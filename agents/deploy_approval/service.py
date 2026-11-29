@@ -84,6 +84,7 @@ logger = logging.getLogger(__name__)
 AGENT_CORE_STATUS_PROBE_TIMEOUT_SECONDS = 4.0
 RUNTIME_IMAGE_CHECK_INTERVAL_SECONDS = 30 * 60
 DEPLOYMENT_UNCERTAIN_ESCALATION_SECONDS = 900
+COMMAND_GUIDANCE_MACHINE_PROBE_BUDGET_SECONDS = 10.0
 
 
 class DeployControllerError(Exception):
@@ -2534,28 +2535,59 @@ class DeployController:
         is_runtime_redeploy = isinstance(runtime_bindings, list) and bool(runtime_bindings)
         if is_runtime_redeploy:
             pending_ids = self._runtime_redeploy_pending_ids(state)
-            drift_components = [
+            verification_components = [
                 component for component in components
                 if isinstance(component, dict)
                 and component.get("component_id") in pending_ids
             ]
             machine_groups = self._runtime_redeploy_machine_groups(
-                state, drift_components, repo,
+                state, verification_components, repo,
             )
-            verified_machine_groups = await self._machine_groups_verify_endpoints(
-                machine_groups, repo, drift_components,
+        else:
+            deployed_ids = _component_id_set(state.get("deployments", []))
+            verification_components = [
+                component for component in components
+                if isinstance(component, dict)
+                and component.get("component_id") not in deployed_ids
+            ]
+            machine_groups = self._get_machine_groups_for_components(
+                verification_components, repo,
             )
-            command_lines = await self._machine_notice_lines(
-                verified_machine_groups, repo, mention_owners=True,
-                test_only=test_only, components=components, pr=pr,
-                groups_verified=True,
+        projection_version = self._machine_projection_version(repo)
+        machine_cache_key = self._machine_adaptation_cache_key(
+            repo, pr_number, head_sha, round_id_for_state(state),
+            "deploy-requested", verification_components, projection_version,
+        )
+        verified_machine_groups = self._cached_machine_adaptation(machine_cache_key)
+        if verified_machine_groups is None:
+            verified_machine_groups = await self._machine_groups_verify_endpoints_for_guidance(
+                machine_groups, repo, verification_components,
+                time.monotonic() + COMMAND_GUIDANCE_MACHINE_PROBE_BUDGET_SECONDS,
             )
+            try:
+                projection_after = self._machine_projection_version(repo)
+            except Exception:
+                projection_after = ""
+            if projection_after == projection_version:
+                self._remember_machine_adaptation(
+                    machine_cache_key, verified_machine_groups,
+                )
+            else:
+                verified_machine_groups = []
+        command_lines = await self._machine_notice_lines(
+            verified_machine_groups, repo, mention_owners=True,
+            test_only=test_only, components=components, pr=pr,
+            groups_verified=True,
+        )
+        if is_runtime_redeploy:
             next_step = (
                 [
                     "请以下机器负责人直接执行对应审批命令；`/request_deploy` 仍是可选的申请操作。",
                     *command_lines,
                 ]
-                if command_lines else self._machine_blocking_summary(verified_machine_groups)
+                if command_lines else self._machine_blocking_summary(
+                    verified_machine_groups, verification_components, pr=pr,
+                )
             )
             topic = "runtime-redeploy-request-created"
             message = "\n".join([
@@ -2563,19 +2595,14 @@ class DeployController:
                 *next_step,
             ])
         else:
-            machine_groups = self._get_machine_groups_for_components(
-                components, repo,
-            )
-            command_lines = await self._machine_notice_lines(
-                machine_groups, repo, mention_owners=True,
-                test_only=test_only, components=components, pr=pr,
-            )
             next_step = (
                 [
                     "请以下机器负责人直接执行对应审批命令，部署完成后即可开始测试。",
                     *command_lines,
                 ]
-                if command_lines else self._machine_blocking_summary(machine_groups)
+                if command_lines else self._machine_blocking_summary(
+                    verified_machine_groups, verification_components, pr=pr,
+                )
             )
             topic = "deployment-requested-next-approver"
             message = "\n".join([
@@ -2916,17 +2943,10 @@ class DeployController:
                         fresh_state,
                     )
                     if identity_unconfirmed:
-                        commands = await self._runtime_drift_command_lines(
-                            fresh_state, repo, pr_number=pr_number,
-                        )
                         message = (
                             "历史部署记录的设备身份无法确认；这次没有创建重新部署申请。"
-                            "请按当前仓库授权并验证过的地址明确重新确认。"
+                            "请按当前阶段显示的授权和验证结果操作。"
                         )
-                        if commands:
-                            message += "\n" + "\n".join(
-                                f"`{command}`" for command in commands
-                            )
                         await self._post_command_reply(
                             repo, pr_number, comment_id, message,
                             topic="runtime-redeploy-request-identity-reconfirmation",
@@ -2969,9 +2989,23 @@ class DeployController:
                         topic="runtime-redeploy-request-no-compatible-machine",
                     )
                     return True
-                machine_groups = await self._machine_groups_verify_endpoints(
+                machine_projection_before = self._machine_projection_version(repo)
+                machine_groups = await self._machine_groups_verify_endpoints_for_guidance(
                     machine_groups, repo, drift_components,
+                    time.monotonic() + COMMAND_GUIDANCE_MACHINE_PROBE_BUDGET_SECONDS,
                 )
+                machine_projection_after = self._machine_projection_version(repo)
+                if machine_projection_after == machine_projection_before:
+                    request_machine_cache_key = self._machine_adaptation_cache_key(
+                        repo, pr_number, working_state["head_sha"],
+                        round_id_for_state(working_state), "deploy-requested",
+                        drift_components, machine_projection_after,
+                    )
+                    self._remember_machine_adaptation(
+                        request_machine_cache_key, machine_groups,
+                    )
+                else:
+                    machine_groups = []
                 fresh_request_comment = await self._revalidate_request_deploy_comment(
                     repo, pr_number, comment_id, pr_author_id,
                 )
@@ -2989,7 +3023,10 @@ class DeployController:
                     deployments=self._enrich_deployments_for_render(
                         working_state.get("deployments", []), repo,
                     ),
+                    _machine_groups_verified=True,
+                    _machine_projection_state=working_state,
                 )
+                request_machine_projection_version = self._machine_projection_version(repo)
 
                 async def guard_drift_request_authorization() -> bool:
                     fresh_comment = await self._revalidate_request_deploy_comment(
@@ -3004,6 +3041,12 @@ class DeployController:
                         and not fresh_request_pr.get("draft")
                         and fresh_request_pr.get("head", {}).get("sha") == pr_head
                     ):
+                        return False
+                    try:
+                        if (self._machine_projection_version(repo)
+                                != request_machine_projection_version):
+                            return False
+                    except Exception:
                         return False
                     return await self._fresh_review_evidence_matches_state(
                         repo, pr_number, pr_head,
@@ -3087,13 +3130,14 @@ class DeployController:
             }
             state["last_processed_comment_id"] = comment_id
 
+            request_machine_projection_version = self._machine_projection_version(repo)
             async def guard_request_deploy_authorization() -> bool:
                 fresh_comment = await self._revalidate_request_deploy_comment(
                     repo, pr_number, comment_id, pr_author_id,
                 )
                 fresh_pr = await self.proxy.get_pr(repo, pr_number)
                 fresh_user = fresh_pr.get("user", {}) if isinstance(fresh_pr, dict) else {}
-                return bool(
+                if not bool(
                     fresh_comment is not None
                     and isinstance(fresh_pr, dict)
                     and fresh_pr.get("state") == "open"
@@ -3102,7 +3146,15 @@ class DeployController:
                     and fresh_pr.get("head", {}).get("sha") == pr_head
                     and isinstance(fresh_user, dict)
                     and str(fresh_user.get("id") or "") == pr_author_id
-                )
+                ):
+                    return False
+                try:
+                    return (
+                        self._machine_projection_version(repo)
+                        == request_machine_projection_version
+                    )
+                except Exception:
+                    return False
 
             # Validate state before persisting
             self._validate_hidden_state(state)
@@ -3110,6 +3162,7 @@ class DeployController:
             markdown = await self._deploy_requested_markdown(
                 repo, pr_number, pr_head, components, machine_groups,
                 test_only=self._is_test_only_pr(pr_data),
+                _machine_projection_state=state,
             )
             event = {
                 "event": "Deployment requested",
@@ -3161,19 +3214,12 @@ class DeployController:
                     topic="runtime-redeploy-no-confirmed-drift",
                 )
                 return state, state, False, False, True
-            commands = await self._runtime_drift_command_lines(
-                state, repo, pr_number=pr_number,
-            )
             if drift_exists:
                 message = "已确认运行镜像存在差异，请明确选择当前已授权并验证的机器 IP。"
             else:
                 message = (
                     "历史部署记录的设备身份和当前地址无法自动确认；这次没有发送部署请求。"
-                    "请明确选择 PR Summary 中当前授权并验证过的机器 IP 重新确认。"
-                )
-            if commands:
-                message += "\n" + "\n".join(
-                    f"`{command}`" for command in commands
+                    "请按当前阶段显示的授权和验证结果操作。"
                 )
             await self._post_command_reply(
                 repo, pr_number, comment_id, message,
@@ -5565,7 +5611,9 @@ class DeployController:
                         *(
                             ["请按下面的命令继续审批：", *notice_lines]
                             if notice_lines else
-                            self._machine_blocking_summary(remaining_groups)
+                            self._machine_blocking_summary(
+                                remaining_groups, remaining, pr=pr_data,
+                            )
                         ),
                     ]),
                 )
@@ -7154,6 +7202,7 @@ class DeployController:
         *, endpoints: list[str] | None = None,
         endpoint_diagnostics: list[dict] | None = None,
         force_refresh: bool = False,
+        only_cached: bool = False,
     ) -> list[dict[str, object]]:
         """Authenticate and read each candidate endpoint's actual runtimes."""
         alias = str(getattr(machine, "alias", "") or "")
@@ -7270,7 +7319,7 @@ class DeployController:
 
         def record_endpoint_diagnostic(
             item: dict, *, status: str, reason: str, component_id: str = "",
-            reachable: bool | None = None, request_attempted: bool = False,
+            reachable: bool | None = None, request_attempted: bool | None = False,
         ) -> dict:
             if not isinstance(endpoint_diagnostics, list):
                 return {}
@@ -7284,9 +7333,30 @@ class DeployController:
                 diagnostic["component_id"] = component_id
             if reachable is not None:
                 diagnostic["reachable"] = reachable
-            diagnostic["request_attempted"] = request_attempted
+            if request_attempted is not None:
+                diagnostic["request_attempted"] = request_attempted
             endpoint_diagnostics.append(diagnostic)
             return diagnostic
+
+        def remember_endpoint_result(cache_key: tuple, value: dict) -> dict:
+            checked_at = time.monotonic()
+            cached_value = copy.deepcopy(value)
+            cached_value["_verification_checked_at"] = checked_at
+            cached_diagnostics = cached_value.get("_endpoint_diagnostics")
+            if isinstance(cached_diagnostics, list):
+                for diagnostic in cached_diagnostics:
+                    if isinstance(diagnostic, dict):
+                        diagnostic["_verification_checked_at"] = checked_at
+            endpoint_ip = str(cached_value.get("ip", "") or "")
+            if isinstance(endpoint_diagnostics, list):
+                for diagnostic in endpoint_diagnostics:
+                    if (isinstance(diagnostic, dict)
+                            and diagnostic.get("ip") == endpoint_ip):
+                        diagnostic["_verification_checked_at"] = checked_at
+            self._agent_core_verified_endpoints_cache[cache_key] = (
+                checked_at, cached_value,
+            )
+            return cached_value
 
         def error_status_code(exc: Exception) -> int | None:
             current = exc
@@ -7441,15 +7511,27 @@ class DeployController:
                 projection_version,
                 component_signature,
             )
+            cache_now = time.monotonic()
             cached = self._agent_core_verified_endpoints_cache.get(cache_key)
-            if (not force_refresh and cached is not None
-                    and now - cached[0] < AGENT_CORE_ENDPOINT_CACHE_TTL_SECONDS):
+            if ((not force_refresh or only_cached) and cached is not None
+                    and cache_now - cached[0] < AGENT_CORE_ENDPOINT_CACHE_TTL_SECONDS):
                 for diagnostic in cached[1].get("_endpoint_diagnostics", []):
                     if isinstance(endpoint_diagnostics, list) and isinstance(diagnostic, dict):
-                        endpoint_diagnostics.append(copy.deepcopy(diagnostic))
+                        cached_diagnostic = copy.deepcopy(diagnostic)
+                        cached_diagnostic["_verification_checked_at"] = cached[0]
+                        endpoint_diagnostics.append(cached_diagnostic)
                 if cached[1].get("_verification_failed") is True:
                     continue
-                verified.append(copy.deepcopy(cached[1]))
+                cached_endpoint = copy.deepcopy(cached[1])
+                cached_endpoint["_verification_checked_at"] = cached[0]
+                verified.append(cached_endpoint)
+                continue
+            if only_cached:
+                record_endpoint_diagnostic(
+                    item, status="not_checked",
+                    reason="本次检查时间已用完，运行状态尚未确认。",
+                    request_attempted=None,
+                )
                 continue
             request_state = {"attempted": False}
 
@@ -7472,13 +7554,11 @@ class DeployController:
                         reason="Agent Core 请求未取得确定结果。",
                         request_attempted=request_attempted,
                     )
-                    self._agent_core_verified_endpoints_cache[cache_key] = (
-                        time.monotonic(), {
-                            "ip": endpoint_ip, "label": item.get("label", ""),
-                            "component_ids": [], "_verification_failed": True,
-                            "_endpoint_diagnostics": [diagnostic] if diagnostic else [],
-                        },
-                    )
+                    remember_endpoint_result(cache_key, {
+                        "ip": endpoint_ip, "label": item.get("label", ""),
+                        "component_ids": [], "_verification_failed": True,
+                        "_endpoint_diagnostics": [diagnostic] if diagnostic else [],
+                    })
                     continue
                 supported_ids: list[str] = []
                 runtime_observations: dict[str, dict[str, str]] = {}
@@ -7610,13 +7690,11 @@ class DeployController:
                         if isinstance(diagnostic, dict)
                         and diagnostic.get("ip") == endpoint_ip
                     ]
-                    self._agent_core_verified_endpoints_cache[cache_key] = (
-                        time.monotonic(), {
-                            "ip": endpoint_ip, "label": item.get("label", ""),
-                            "component_ids": [], "_verification_failed": True,
-                            "_endpoint_diagnostics": endpoint_failures,
-                        },
-                    )
+                    remember_endpoint_result(cache_key, {
+                        "ip": endpoint_ip, "label": item.get("label", ""),
+                        "component_ids": [], "_verification_failed": True,
+                        "_endpoint_diagnostics": endpoint_failures,
+                    })
                     continue
                 result: dict[str, object] = {
                     "ip": endpoint_ip,
@@ -7625,10 +7703,6 @@ class DeployController:
                 }
                 if runtime_observations:
                     result["runtime_observations"] = runtime_observations
-                self._agent_core_verified_endpoints_cache[cache_key] = (
-                    time.monotonic(), copy.deepcopy(result),
-                )
-                verified.append(result)
                 if runtime_failures:
                     result["_endpoint_diagnostics"] = [
                         copy.deepcopy(diagnostic)
@@ -7636,9 +7710,7 @@ class DeployController:
                         if isinstance(diagnostic, dict)
                         and diagnostic.get("ip") == endpoint_ip
                     ]
-                    self._agent_core_verified_endpoints_cache[cache_key] = (
-                        time.monotonic(), copy.deepcopy(result),
-                    )
+                verified.append(remember_endpoint_result(cache_key, result))
             except Exception as exc:
                 request_attempted = request_state.get("attempted") is True
                 if policy_binding_changed(endpoint_ip):
@@ -7654,13 +7726,11 @@ class DeployController:
                         item, status=status, reason=reason,
                         request_attempted=True,
                     )
-                    self._agent_core_verified_endpoints_cache[cache_key] = (
-                        time.monotonic(), {
-                            "ip": endpoint_ip, "label": item.get("label", ""),
-                            "component_ids": [], "_verification_failed": True,
-                            "_endpoint_diagnostics": [diagnostic] if diagnostic else [],
-                        },
-                    )
+                    remember_endpoint_result(cache_key, {
+                        "ip": endpoint_ip, "label": item.get("label", ""),
+                        "component_ids": [], "_verification_failed": True,
+                        "_endpoint_diagnostics": [diagnostic] if diagnostic else [],
+                    })
                     logger.info(
                         "Agent Core endpoint verification failed repo=%s machine=%s ip=%s reason=%s",
                         repo, alias, endpoint_ip, type(exc).__name__,
@@ -7688,7 +7758,7 @@ class DeployController:
 
     async def _machine_groups_verify_endpoints(
         self, groups: list[dict], repo: str, components: list[dict] | None = None,
-        *, force_refresh: bool = False,
+        *, force_refresh: bool = False, only_cached: bool = False,
     ) -> list[dict]:
         """Restrict command generation to live, runtime-verified endpoints."""
         result = []
@@ -7873,6 +7943,7 @@ class DeployController:
                 endpoints=verification_endpoints,
                 endpoint_diagnostics=endpoint_diagnostics,
                 force_refresh=force_refresh,
+                only_cached=only_cached,
             )
             latest_status = None
             latest_matches = []
@@ -8077,6 +8148,37 @@ class DeployController:
                         group["agent_core_status"] = "available"
             result.append(group)
         return result
+
+    async def _machine_groups_verify_endpoints_for_guidance(
+        self, groups: list[dict], repo: str, components: list[dict] | None,
+        deadline: float | None,
+    ) -> list[dict]:
+        """Run one bounded read-only machine probe batch for user guidance."""
+        if deadline is None:
+            deadline = time.monotonic() + COMMAND_GUIDANCE_MACHINE_PROBE_BUDGET_SECONDS
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return await self._machine_groups_verify_endpoints(
+                groups, repo, components, only_cached=True,
+            )
+        try:
+            return await asyncio.wait_for(
+                self._machine_groups_verify_endpoints(
+                    groups, repo, components, force_refresh=False,
+                ),
+                timeout=remaining,
+            )
+        except asyncio.TimeoutError:
+            logger.info(
+                "lifecycle machine guidance probe budget exhausted repo=%s groups=%s",
+                repo, len(groups) if isinstance(groups, list) else 0,
+            )
+            # Recover any endpoint results completed before the batch deadline.
+            # This path cannot issue a request or turn an unattempted address
+            # into a network failure.
+            return await self._machine_groups_verify_endpoints(
+                groups, repo, components, only_cached=True,
+            )
 
     def _get_machine_groups_for_components(
         self, components: list[dict], repo: str,
@@ -10105,17 +10207,75 @@ class DeployController:
         machine_groups_verified = bool(
             kwargs.pop("_machine_groups_verified", False)
         )
+        machine_projection_state = kwargs.pop("_machine_projection_state", None)
+        machine_probe_deadline = kwargs.pop(
+            "_machine_probe_deadline",
+            time.monotonic() + COMMAND_GUIDANCE_MACHINE_PROBE_BUDGET_SECONDS,
+        )
         runtime_machine_groups = kwargs.pop("_runtime_machine_groups", None)
         mention_owners = kwargs.pop("_mention_owners", False)
         if display_status == "deploy-requested" and not suppress_approval_commands:
-            command_groups = (
-                machine_groups if machine_groups_verified
-                and isinstance(machine_groups, list) else
-                await self._machine_groups_verify_endpoints(
-                    machine_groups if isinstance(machine_groups, list) else [],
-                    repo, components,
-                )
-            )
+            if machine_groups_verified and isinstance(machine_groups, list):
+                command_groups = machine_groups
+            else:
+                verification_components = list(components or [])
+                if isinstance(machine_projection_state, dict):
+                    state_components = machine_projection_state.get("components", [])
+                    if isinstance(state_components, list):
+                        deployed_ids = _component_id_set(
+                            machine_projection_state.get("deployments", []),
+                        )
+                        pending_ids = (
+                            self._runtime_redeploy_pending_ids(machine_projection_state)
+                            if machine_projection_state.get("runtime_redeploy") else
+                            set()
+                        )
+                        verification_components = [
+                            item for item in state_components
+                            if isinstance(item, dict)
+                            and (item.get("component_id") in pending_ids
+                                 if pending_ids else
+                                 item.get("component_id") not in deployed_ids)
+                        ]
+                projection_before = ""
+                cache_key = None
+                cached_groups = None
+                if (isinstance(machine_projection_state, dict)
+                        and isinstance(machine_projection_state.get("head_sha"), str)
+                        and verification_components):
+                    try:
+                        projection_before = self._machine_projection_version(repo)
+                        cache_key = self._machine_adaptation_cache_key(
+                            repo, pr_number,
+                            machine_projection_state["head_sha"],
+                            round_id_for_state(machine_projection_state),
+                            display_status, verification_components,
+                            projection_before,
+                        )
+                        cached_groups = self._cached_machine_adaptation(cache_key)
+                    except Exception:
+                        projection_before = ""
+                        cache_key = None
+                        cached_groups = None
+                if cached_groups is not None:
+                    command_groups = cached_groups
+                else:
+                    command_groups = await self._machine_groups_verify_endpoints_for_guidance(
+                        machine_groups if isinstance(machine_groups, list) else [],
+                        repo, verification_components, machine_probe_deadline,
+                    )
+                    if cache_key is not None and projection_before:
+                        try:
+                            projection_after = self._machine_projection_version(repo)
+                        except Exception:
+                            projection_after = ""
+                        if projection_after == projection_before:
+                            self._remember_machine_adaptation(cache_key, command_groups)
+                        else:
+                            # A policy/identity change invalidates every address
+                            # in the just-finished snapshot before it reaches a
+                            # persisted Summary.
+                            command_groups = []
         try:
             parameters = inspect.signature(renderer).parameters
             supports_display_status = (
@@ -10541,8 +10701,9 @@ class DeployController:
             machine_groups, state, repo,
         )
         verified_groups = (
-            await self._machine_groups_verify_endpoints(
+            await self._machine_groups_verify_endpoints_for_guidance(
                 machine_groups, repo, remaining,
+                time.monotonic() + COMMAND_GUIDANCE_MACHINE_PROBE_BUDGET_SECONDS,
             )
             if status == "deploy-ready" and not command_pending else []
         )
@@ -10557,6 +10718,7 @@ class DeployController:
             display_status=status, test_only=test_only,
             gate_note=progress_notes, deployments=deployments,
             _suppress_approval_commands=command_pending,
+            _machine_projection_state=state,
         )
         if status == "deploying" and not self._deployment_request_was_submitted(state):
             markdown = self._mark_request_step_not_submitted(markdown)
@@ -11311,7 +11473,7 @@ class DeployController:
                 deployments_complete=deployments_complete,
                 acceptance_pending=acceptance_pending,
                 acceptance_reviewers_configured=reviewers_configured,
-                acceptance_reviewers=eligible_reviewers,
+                acceptance_reviewers=([] if acceptance_pending else eligible_reviewers),
             )
             action_heading = re.search(r"(?m)^### Next action[ \t]*$", fresh_testing)
             if action_heading is not None:
@@ -11322,49 +11484,30 @@ class DeployController:
                 action_end = (action_start + next_template_heading.start()
                               if next_template_heading else len(fresh_testing))
                 next_action = fresh_testing[action_start:action_end].strip()
-                if acceptance_pending and self._is_test_only_pr(pr):
+                if acceptance_pending:
                     reviewer_guidance = self._acceptance_reviewer_guidance(
                         repo, pr, reviewers_configured, eligible_reviewers,
+                        mention=False,
                     )
-                    if reviewers_configured:
-                        record_test_instruction = (
-                            "当前仓库所有有效验收白名单成员仍可按原有权限输入 "
-                            "`/record_test result=pass` 或 `/record_test result=fail`。"
-                        )
-                    else:
-                        record_test_instruction = (
-                            "配置当前仓库有效验收名单后，名单成员仍按原有规则获得 "
-                            "`/record_test` 权限。"
-                        )
                     if eligible_reviewers:
-                        next_action = "\n\n".join((
-                            next_action, reviewer_guidance, record_test_instruction,
-                        ))
-                    else:
-                        upload_followup = next((
-                            line for line in next_action.splitlines()
-                            if line.startswith("如需补充测试视频或图片，可")
-                        ), "")
-                        next_action = "\n\n".join(
-                            part for part in (
-                                reviewer_guidance, record_test_instruction,
-                                upload_followup,
-                            ) if part
+                        record_test_instruction = (
+                            "验收通过执行 `/record_test result=pass`；"
+                            "验收未通过执行 `/record_test result=fail`。"
                         )
-                elif acceptance_pending and not eligible_reviewers:
-                    reviewer_guidance = self._acceptance_reviewer_guidance(
-                        repo, pr, reviewers_configured, eligible_reviewers,
-                    )
-                    if reviewers_configured:
-                        next_action = "\n\n".join((
-                            reviewer_guidance,
-                            "由当前仓库验收白名单中的获授权账号输入 `/record_test result=pass` 或 `/record_test result=fail`。",
-                        ))
                     else:
-                        next_action = "\n\n".join((
-                            reviewer_guidance,
-                            "配置有效的当前仓库验收账号后，获授权验收人才能输入 `/record_test result=pass` 或 `/record_test result=fail`。",
-                        ))
+                        record_test_instruction = (
+                            "当前仓库没有可确认的授权验收账号，请联系仓库维护者配置。"
+                        )
+                    upload_followup = next((
+                        line for line in next_action.splitlines()
+                        if line.startswith("如需补充测试视频或图片，可")
+                    ), "")
+                    next_action = "\n\n".join(
+                        part for part in (
+                            reviewer_guidance, record_test_instruction,
+                            upload_followup,
+                        ) if part
+                    )
                 action_start = visible.find("### Next action")
                 action_content_start = (action_start + len("### Next action")
                                         if action_start >= 0 else -1)
@@ -13320,8 +13463,31 @@ class DeployController:
     def _remember_machine_adaptation(
         self, cache_key: tuple, groups: list[dict],
     ) -> None:
+        checked_times: list[float] = []
+
+        def collect_checked_times(value) -> None:
+            if isinstance(value, dict):
+                checked_at = value.get("_verification_checked_at")
+                if (isinstance(checked_at, (int, float))
+                        and not isinstance(checked_at, bool)):
+                    checked_times.append(float(checked_at))
+                for nested in value.values():
+                    collect_checked_times(nested)
+            elif isinstance(value, (list, tuple)):
+                for nested in value:
+                    collect_checked_times(nested)
+
+        collect_checked_times(groups)
+        if not checked_times:
+            # Static or unattempted diagnostics are not runtime verification.
+            return
+        checked_at = min(checked_times)
+        now = time.monotonic()
+        if (checked_at > now
+                or now - checked_at >= AGENT_CORE_ENDPOINT_CACHE_TTL_SECONDS):
+            return
         self._machine_adaptation_snapshots[cache_key] = (
-            time.monotonic(), copy.deepcopy(groups),
+            checked_at, copy.deepcopy(groups),
         )
         while len(self._machine_adaptation_snapshots) > 256:
             oldest = min(
@@ -13405,7 +13571,7 @@ class DeployController:
                     base_groups, state, repo,
                 )
                 verified_groups = await self._machine_groups_verify_endpoints(
-                    base_groups, repo, components,
+                    base_groups, repo, components, force_refresh=True,
                 )
             except Exception as exc:
                 logger.warning("machine projection verification failed %s#%s reason=%s",
@@ -13433,6 +13599,22 @@ class DeployController:
         deployments = [item for item in state.get("deployments", [])
                        if isinstance(item, dict)
                        and item.get("phase") == "deployed"]
+        notice_components = components
+        if state.get("status") == "deploy-requested":
+            if state.get("runtime_redeploy"):
+                pending_ids = self._runtime_redeploy_pending_ids(state)
+                notice_components = [
+                    component for component in components
+                    if isinstance(component, dict)
+                    and component.get("component_id") in pending_ids
+                ]
+            else:
+                deployed_ids = _component_id_set(deployments)
+                notice_components = [
+                    component for component in components
+                    if isinstance(component, dict)
+                    and component.get("component_id") not in deployed_ids
+                ]
         runtime_refresh_incomplete = False
         if deployments:
             prior_state = copy.deepcopy(state)
@@ -13505,22 +13687,25 @@ class DeployController:
                 return "incomplete"
             if not summary_written:
                 return "incomplete"
-            if state.get("status") == "deploy-ready":
-                try:
-                    notice_written = await self._post_deploy_ready_notice(
-                        repo, pr_number, head_sha=head_sha,
-                        round_id=round_id_for_state(state),
-                        review_evidence=state.get("review_evidence", {}),
-                        components=components,
-                        verified_groups=verified_groups,
-                        projection_version=projection_before,
-                    )
-                except Exception as exc:
-                    logger.warning("machine notice projection failed %s#%s reason=%s",
-                                   repo, pr_number, type(exc).__name__)
-                    return "incomplete"
-                if not notice_written:
-                    return "incomplete"
+            try:
+                notice_groups = self._verified_groups_for_components(
+                    verified_groups, notice_components,
+                )
+                notice_written = await self._post_deploy_ready_notice(
+                    repo, pr_number, head_sha=head_sha,
+                    round_id=round_id_for_state(state),
+                    review_evidence=state.get("review_evidence", {}),
+                    components=notice_components,
+                    verified_groups=notice_groups,
+                    projection_version=projection_before,
+                    lifecycle_status=state.get("status", ""),
+                )
+            except Exception as exc:
+                logger.warning("machine notice projection failed %s#%s reason=%s",
+                               repo, pr_number, type(exc).__name__)
+                return "incomplete"
+            if not notice_written:
+                return "incomplete"
 
         try:
             latest_pr = await self.proxy.get_pr(repo, pr_number)
@@ -13563,8 +13748,11 @@ class DeployController:
         self, repo: str, pr_number: int, *, head_sha: str, round_id: str,
         review_evidence: dict, components: list[dict],
         verified_groups: list[dict], projection_version: str,
+        lifecycle_status: str = "deploy-ready",
     ) -> bool:
-        """Notify once per distinct deploy-ready machine command projection."""
+        """Notify once per distinct verified machine command projection."""
+        if lifecycle_status not in {"deploy-ready", "deploy-requested"}:
+            return False
         build_comment_id = review_evidence.get("build_comment_id")
         if type(build_comment_id) is not int or build_comment_id <= 0:
             return False
@@ -13573,15 +13761,15 @@ class DeployController:
         if not isinstance(verified_groups, list):
             return False
         cache_key = self._machine_adaptation_cache_key(
-            repo, pr_number, head_sha, round_id, "deploy-ready",
+            repo, pr_number, head_sha, round_id, lifecycle_status,
             components, projection_version,
         )
         event_fingerprint = hashlib.sha256(
             repr(sorted(self._review_evidence_identity(review_evidence).items())).encode(),
         ).hexdigest()
         notice_identity = "\0".join((
-            repo, str(pr_number), head_sha, round_id, "deploy-ready",
-            str(build_comment_id), event_fingerprint, projection_version,
+            repo, str(pr_number), head_sha, round_id, lifecycle_status,
+            str(build_comment_id), event_fingerprint,
         ))
 
         async def context_is_current() -> bool:
@@ -13603,13 +13791,35 @@ class DeployController:
                     or not isinstance(full_name, str)
                     or full_name.casefold() != repo.casefold()
                     or not isinstance(state, dict)
-                    or state.get("status") != "deploy-ready"
+                    or state.get("status") != lifecycle_status
                     or state.get("head_sha") != head_sha
                     or round_id_for_state(state) != round_id
                     or not isinstance(state.get("review_evidence"), dict)
                     or self._review_evidence_identity(state.get("review_evidence", {}))
                     != self._review_evidence_identity(review_evidence)
-                    or self._canonical_component_snapshot(state.get("components", []))
+                    ):
+                return False
+            state_components = state.get("components", [])
+            if not isinstance(state_components, list):
+                return False
+            if lifecycle_status == "deploy-requested":
+                if state.get("runtime_redeploy"):
+                    pending_ids = self._runtime_redeploy_pending_ids(state)
+                    expected_components = [
+                        component for component in state_components
+                        if isinstance(component, dict)
+                        and component.get("component_id") in pending_ids
+                    ]
+                else:
+                    deployed_ids = _component_id_set(state.get("deployments", []))
+                    expected_components = [
+                        component for component in state_components
+                        if isinstance(component, dict)
+                        and component.get("component_id") not in deployed_ids
+                    ]
+            else:
+                expected_components = state_components
+            if (self._canonical_component_snapshot(expected_components)
                     != self._canonical_component_snapshot(components)):
                 return False
             try:
@@ -13623,12 +13833,12 @@ class DeployController:
                     or policy_status.get("machines_configured") is not True):
                 return False
             if self._machine_adaptation_cache_key(
-                    repo, pr_number, head_sha, round_id, "deploy-ready",
+                    repo, pr_number, head_sha, round_id, lifecycle_status,
                     components, latest_projection) != cache_key:
                 return False
             return await self._fresh_review_evidence_matches_state(
                 repo, pr_number, head_sha, review_evidence,
-                expected_components=components,
+                expected_components=state_components,
             )
 
         def latest_notice_marker(comments) -> str:
@@ -13677,7 +13887,11 @@ class DeployController:
             group for group in verified_groups if isinstance(group, dict)
             and self._has_verified_endpoint_covering(group, required_ids)
         ]
-        message_lines = ["当前提交的构建和审核已经完成，可以开始部署审批。"]
+        message_lines = [
+            "当前提交的构建和审核已经完成，可以开始部署审批。"
+            if lifecycle_status == "deploy-ready" else
+            "部署申请已经提交，以下是当前剩余组件的审批情况。"
+        ]
         if command_lines:
             message_lines.extend(["可以按下面的机器命令审批：", *command_lines])
             if len(full_groups) == 1:
@@ -13689,21 +13903,38 @@ class DeployController:
             elif required_ids:
                 message_lines.append("没有单台机器覆盖全部组件，请按上面的命令分批审批。")
         else:
-            message_lines.extend(self._machine_blocking_summary(verified_groups))
-        message_lines.append("`/request_deploy` 是可选的，不是部署审批的前提。")
+            message_lines.extend(self._machine_blocking_summary(
+                verified_groups, components, pr=display_pr,
+            ))
+        if lifecycle_status == "deploy-ready":
+            message_lines.append("`/request_deploy` 是可选的，不是部署审批的前提。")
+        else:
+            message_lines.append("部署申请已经提交，不需要重复申请。")
+        message_lines.append("可执行 `/deploy_status` 查询机器状态和进度。")
         message_digest = hashlib.sha256(
             "\n".join(message_lines).encode("utf-8"),
         ).hexdigest()
         marker = "<!-- deploy-approval-notice:v1:" + hashlib.sha256(
             (notice_identity + "\0" + message_digest).encode("utf-8"),
         ).hexdigest() + " -->"
+        legacy_marker = ""
+        if lifecycle_status == "deploy-ready":
+            legacy_identity = "\0".join((
+                repo, str(pr_number), head_sha, round_id, lifecycle_status,
+                str(build_comment_id), event_fingerprint, projection_version,
+            ))
+            legacy_marker = "<!-- deploy-approval-notice:v1:" + hashlib.sha256(
+                (legacy_identity + "\0" + message_digest).encode("utf-8"),
+            ).hexdigest() + " -->"
         try:
             comments = await self.proxy.get_issue_comments(repo, pr_number)
         except Exception:
             return False
         if not isinstance(comments, list):
             return False
-        if latest_notice_marker(comments) == marker:
+        last_marker = latest_notice_marker(comments)
+        if (last_marker == marker
+                or (legacy_marker and last_marker == legacy_marker)):
             return True
         # The trusted review and live machine projection may change while the
         # comments read waits; the lifecycle and Review evidence guard stays
@@ -13802,6 +14033,7 @@ class DeployController:
             if isinstance(verified_groups, list) else None
         )
         cached_groups = self._cached_machine_adaptation(cache_key)
+        completed_fresh_verification = False
         if verified_groups is not None:
             verified_groups = self._verified_groups_for_components(
                 verified_groups, verification_components,
@@ -13811,7 +14043,9 @@ class DeployController:
         else:
             verified_groups = await self._machine_groups_verify_endpoints(
                 machine_groups, repo, verification_components,
+                force_refresh=True,
             )
+            completed_fresh_verification = True
         if full_verified_groups is None:
             full_verified_groups = self._verified_groups_for_components(
                 verified_groups, components,
@@ -13827,7 +14061,8 @@ class DeployController:
                     projection_after,
                 ) != cache_key):
             return False
-        self._remember_machine_adaptation(cache_key, verified_groups)
+        if completed_fresh_verification:
+            self._remember_machine_adaptation(cache_key, verified_groups)
 
         if state.get("status") == "deploy-ready":
             builds = [
@@ -14029,7 +14264,7 @@ class DeployController:
         )
 
     _PARSE_ERROR_REASONS = {
-        "duplicate_argument": "同一个参数填写了不止一次，请只保留一个值。",
+        "duplicate_argument": "命令中的同一参数填写了不止一次，请检查重复项。",
         "invalid_ip_format": "机器选择器的 IP 格式不正确。",
         "extra_parameter": "这条命令不接受多余的内容，请只发送命令本身。",
         "missing_machine_value": "机器选择器为空，请选择一个具体机器。",
@@ -14038,7 +14273,7 @@ class DeployController:
         "unknown_argument": "命令包含不支持的参数。",
         "invalid_arguments": "命令参数格式不正确。",
         "parameter_error": "命令参数格式不正确。",
-        "command_not_found": "无法识别这条命令，请检查拼写后重试。",
+        "command_not_found": "无法识别命令，请检查拼写。",
         "machine_not_unique": "这个机器选择器对应多台机器，请明确选择一台。",
         "machine_selector_not_found": "找不到你填写的机器。",
     }
@@ -14155,8 +14390,21 @@ class DeployController:
             if isinstance(command_kind, str) else ""
         )
 
-        if classification == "duplicate_argument" and code_text.partition(":")[2].strip() == "machine":
-            return "机器参数填写了两次，请保留一个机器 IP。"
+        if classification == "duplicate_argument":
+            argument = code_text.partition(":")[2].strip().casefold()
+            duplicate_arguments = {
+                "machine": "机器参数重复，请只保留一个机器选择器。",
+                "result": "验收结果参数重复，请只保留一个结果。",
+                "note": "说明参数重复，请只保留一个说明。",
+                "replaces": "替代记录参数重复，请只保留一个值。",
+                "head": "提交版本参数重复，请只保留一个值。",
+                "round": "轮次参数重复，请只保留一个值。",
+                "id": "记录编号参数重复，请只保留一个值。",
+            }
+            if argument in duplicate_arguments:
+                return duplicate_arguments[argument]
+            if re.fullmatch(r"[a-z][a-z0-9_]{0,39}", argument):
+                return f"参数 `{argument}` 重复，请只保留一个值。"
         if classification in self._PARSE_ERROR_REASONS:
             return self._PARSE_ERROR_REASONS[classification]
         if exception is not None:
@@ -14184,15 +14432,25 @@ class DeployController:
         # "correct operation" block always comes from lifecycle guidance.
         raw_message = message.strip() if isinstance(message, str) else ""
         forbidden = (
-            "HEAD", "round", "Lifecycle", "lifecycle", "yaml", "YAML",
-            "ZERO deploy POST", "MATCH", "MISMATCH", "UNAVAILABLE",
-            "Owner：", "Traceback", "Exception", "数据库", "database",
-            "/approve_deploy", "/request_deploy", "/request_acceptance",
-            "/record_test", "machine=", "参数解析", "解析过程", "错误分类",
-            "严格校验", "按下方命令格式修正后重新提交",
+            "head", "round", "lifecycle", "yaml", "post",
+            "match", "mismatch", "unavailable", "traceback", "exception",
+            "database", "component_id", "component id", "machine=",
+            "参数解析", "解析过程", "错误分类", "严格校验",
+            "按下方命令格式修正后重新提交",
         )
-        if raw_message and re.search(r"[\u4e00-\u9fff]", raw_message) \
-                and not any(token in raw_message for token in forbidden):
+        raw_folded = raw_message.casefold()
+        contains_command = bool(re.search(
+            r"(?<![A-Za-z0-9_])/[A-Za-z][A-Za-z0-9_-]*(?:[ \t]+[^\s`]+)*",
+            raw_message,
+        ))
+        contains_internal_id = bool(re.search(
+            r"\b(?:[0-9a-f]{16,}|[0-9a-f]{8}-[0-9a-f-]{27,})\b",
+            raw_message, re.IGNORECASE,
+        ))
+        if (raw_message and len(raw_message) <= 240
+                and re.search(r"[\u4e00-\u9fff]", raw_message)
+                and not contains_command and not contains_internal_id
+                and not any(token in raw_folded for token in forbidden)):
             first_line = next(
                 (line.strip() for line in raw_message.splitlines() if line.strip()),
                 "",
@@ -14232,7 +14490,7 @@ class DeployController:
 
     @staticmethod
     def _format_user_reply(lead: str, next_step: str = "") -> str:
-        """Format every command reply as exactly two user-facing blocks.
+        """Format rejected replies as failure, reason, and current next action.
 
         ``lead`` states what happened; ``next_step`` states what to do now.
         No headings, labels, internal values, or trailing explanations.
@@ -14244,7 +14502,21 @@ class DeployController:
         if not lead_text:
             lead_text = "这条命令当前不能执行。"
         if not next_text:
-            next_text = "请等待 PR Summary 同步后再操作。"
+            next_text = "请执行 `/deploy_status` 查询当前部署和机器状态。"
+        if lead_text.startswith(DeployController._FAILURE_PREFIX):
+            _prefix, separator, reason = lead_text.partition("\n\n原因：")
+            if separator:
+                return (
+                    f"{DeployController._FAILURE_PREFIX}\n\n"
+                    f"原因：{reason.strip()}\n\n{next_text}"
+                )
+            reason_text = lead_text[len(DeployController._FAILURE_PREFIX):].strip()
+            if not reason_text:
+                reason_text = DeployController._GENERIC_ERROR_REASON
+            return (
+                f"{DeployController._FAILURE_PREFIX}\n\n"
+                f"原因：{reason_text}\n\n{next_text}"
+            )
         return f"{lead_text}\n\n{next_text}"
 
     async def _post_command_reply(
@@ -14278,7 +14550,7 @@ class DeployController:
                 "runtime-redeploy-", "request-deploy-", "approve-deploy-",
                 "deployment-preflight-", "deployment-pr-", "deployment-head-",
                 "machine-offline-", "approval-preflight-", "command-not-ready",
-                "command-error-", "command-rejected-", "predeploy-validation-",
+                "command-error", "command-rejected-", "predeploy-validation-",
                 "pr-head-updated", "evidence-link-deprecated",
             )) or topic in {
             "deployment-already-in-progress",
@@ -14291,7 +14563,14 @@ class DeployController:
             }
         )
         error = error or rejected_topic
-        rejected_reply = error or result == "rejected"
+        normalized_topic = topic.casefold().replace("_", "-")
+        effective_result = result if result in {"accepted", "rejected", "uncertain"} else (
+            "uncertain" if any(value in normalized_topic for value in (
+                "uncertain", "outcome-unknown", "result-unknown",
+                "recovery-waiting", "deployment-interrupted",
+            )) else "rejected" if error else "accepted"
+        )
+        rejected_reply = effective_result == "rejected"
         try:
             pr = await self.proxy.get_pr(repo, pr_number)
             state = await self.proxy.read_hidden_state(repo, pr_number)
@@ -14340,9 +14619,10 @@ class DeployController:
         )
         parse_error = ""
         syntax_error = False
-        guidance_cache_keys: list[tuple] | None = None
+        guidance_cache_keys: list[tuple] = []
         source_comment_identity: tuple[str, str, str] | None = None
-        if error:
+        safe_guidance_used = False
+        if error or rejected_reply:
             source_context_started_at = time.monotonic()
             try:
                 origin = await self.proxy.get_comment(repo, comment_id)
@@ -14362,55 +14642,72 @@ class DeployController:
                     str(source_user.get("id", "")),
                     str(source_user.get("login", "")).casefold(),
                 )
-            else:
-                source_comment_identity = ("", "", "")
-            classification_started_at = time.monotonic()
-            parsed, parse_error = self._parse_command_error(
-                source_body if isinstance(source_body, str) else "",
-                comment_id=comment_id,
-            )
-            reason = self._command_error_reason(
-                command_kind=parsed.kind if isinstance(parsed.kind, str) else "",
-                parsed_error=parse_error,
-                topic=topic,
-                message=message,
-            )
-            syntax_error = self._is_deterministic_parse_error(parse_error)
-            if syntax_error:
-                guidance_cache_keys = []
-            logger.info(
-                "command reply timing repo=%s pr=%s comment_id=%s phase=error_classification elapsed_seconds=%.3f syntax_error=%s",
-                repo, pr_number, comment_id,
-                time.monotonic() - classification_started_at,
-                syntax_error,
-            )
+            reason = ""
+            if rejected_reply:
+                classification_started_at = time.monotonic()
+                parsed, parse_error = self._parse_command_error(
+                    source_body if isinstance(source_body, str) else "",
+                    comment_id=comment_id,
+                )
+                reason = self._command_error_reason(
+                    command_kind=parsed.kind if isinstance(parsed.kind, str) else "",
+                    parsed_error=parse_error,
+                    topic=topic,
+                    message=message,
+                )
+                syntax_error = self._is_deterministic_parse_error(parse_error)
+                logger.info(
+                    "command reply timing repo=%s pr=%s comment_id=%s phase=error_classification elapsed_seconds=%.3f syntax_error=%s",
+                    repo, pr_number, comment_id,
+                    time.monotonic() - classification_started_at,
+                    syntax_error,
+                )
             guidance_started_at = time.monotonic()
             try:
                 guidance = await self._lifecycle_next_action_guidance(
-                    repo, pr_number, detail=False, cache_only=syntax_error,
+                    repo, pr_number, detail=False, cache_only=False,
                     cache_validation_keys=guidance_cache_keys,
                 )
-            finally:
-                logger.info(
-                    "command reply timing repo=%s pr=%s comment_id=%s phase=guidance_generation elapsed_seconds=%.3f cache_only=%s",
-                    repo, pr_number, comment_id,
-                    time.monotonic() - guidance_started_at, syntax_error,
-                )
-            message = self._format_user_reply(self._failure_lead(reason), guidance)
-        else:
-            guidance_started_at = time.monotonic()
-            try:
-                guidance = await self._lifecycle_next_action_guidance(repo, pr_number)
             finally:
                 logger.info(
                     "command reply timing repo=%s pr=%s comment_id=%s phase=guidance_generation elapsed_seconds=%.3f cache_only=false",
                     repo, pr_number, comment_id,
                     time.monotonic() - guidance_started_at,
                 )
-            message = self._format_user_reply(message, guidance)
+            if rejected_reply:
+                message = self._format_user_reply(
+                    self._failure_lead(reason), guidance,
+                )
+            elif effective_result == "uncertain":
+                message = self._format_user_reply(
+                    "部署请求已发出，结果尚待确认；请勿重复审批。", guidance,
+                )
+            else:
+                message = self._format_user_reply(message, guidance)
+        else:
+            guidance_started_at = time.monotonic()
+            try:
+                guidance = await self._lifecycle_next_action_guidance(
+                    repo, pr_number, cache_validation_keys=guidance_cache_keys,
+                )
+            finally:
+                logger.info(
+                    "command reply timing repo=%s pr=%s comment_id=%s phase=guidance_generation elapsed_seconds=%.3f cache_only=false",
+                    repo, pr_number, comment_id,
+                    time.monotonic() - guidance_started_at,
+                )
+            if effective_result == "uncertain":
+                message = self._format_user_reply(
+                    "部署请求已发出，结果尚待确认；请勿重复审批。", guidance,
+                )
+            else:
+                message = self._format_user_reply(message, guidance)
         try:
             labels_after_guidance = await self.proxy.get_issue_labels(repo, pr_number)
-            projection_after_guidance = self._machine_projection_version(repo)
+            try:
+                projection_after_guidance = self._machine_projection_version(repo)
+            except Exception:
+                projection_after_guidance = ""
         except Exception:
             labels_after_guidance = None
             projection_after_guidance = ""
@@ -14420,38 +14717,124 @@ class DeployController:
             and label.casefold().startswith(STATUS_PREFIX.casefold())
         )) if isinstance(labels_after_guidance, list) else None
         visible_guidance_commands = self._visible_command_lines(message)
+        reply_round_changed = False
         if status_labels_before_guidance != status_labels_after_guidance:
-            self._record_command_reply_delivery(repo, pr_number, comment_id, False)
-            return False
+            logger.info(
+                "command reply status changed during guidance; rebuilding safe guidance %s#%s comment_id=%s",
+                repo, pr_number, comment_id,
+            )
+            try:
+                current_pr = await self.proxy.get_pr(repo, pr_number)
+                current_state = await self.proxy.read_hidden_state(repo, pr_number)
+            except Exception as exc:
+                logger.info(
+                    "command reply changed-context read unavailable %s#%s reason=%s",
+                    repo, pr_number, type(exc).__name__,
+                )
+                self._record_command_reply_delivery(repo, pr_number, comment_id, False)
+                return False
+            current_head = (
+                (current_pr.get("head") or {}).get("sha", "")
+                if isinstance(current_pr, dict) else ""
+            )
+            if (not isinstance(current_pr, dict)
+                    or current_pr.get("state") != "open"
+                    or current_pr.get("merged") or current_pr.get("draft")
+                    or not isinstance(current_head, str)
+                    or not re.fullmatch(r"[0-9a-f]{40}", current_head)):
+                self._record_command_reply_delivery(repo, pr_number, comment_id, False)
+                return False
+            safe_state = (
+                current_state if isinstance(current_state, dict)
+                and current_state.get("head_sha") == current_head else None
+            )
+            current_round_id = (
+                round_id_for_state(safe_state) if safe_state is not None
+                else make_round_id(current_head, comment_id)
+            )
+            reply_round_changed = (
+                current_head != head or current_round_id != round_id
+            )
+            if reply_round_changed:
+                logger.info(
+                    "command reply context invalidated before final write %s#%s comment_id=%s",
+                    repo, pr_number, comment_id,
+                )
+                self._record_command_reply_delivery(
+                    repo, pr_number, comment_id, False,
+                )
+                return False
+            message = await self._safe_machine_guidance_reply(
+                message, labels_after_guidance, safe_state,
+                repo=repo, pr_number=pr_number, pr=current_pr,
+                review_evidence_valid=False, result=effective_result,
+                allow_remote_upload_lookup=False,
+            )
+            pr = current_pr
+            state_before_guidance = current_state
+            head = current_head
+            has_current_head_state = safe_state is not None
+            round_id = current_round_id
+            status_labels_after_guidance = tuple(sorted(
+                label for label in labels_after_guidance
+                if isinstance(label, str)
+                and label.casefold().startswith(STATUS_PREFIX.casefold())
+            )) if isinstance(labels_after_guidance, list) else None
+            projection_after_guidance = self._machine_projection_version(repo)
+            safe_guidance_used = True
+            guidance_cache_keys.clear()
+            visible_guidance_commands = self._visible_command_lines(message)
         has_machine_approval_guidance = any(
             command.startswith("/approve_deploy")
             for command in visible_guidance_commands
         )
-        # Cached adaptation evidence is relevant to the reply only when an
-        # executable machine approval command is actually shown.
-        machine_guidance_sensitive = has_machine_approval_guidance
-        if syntax_error and (
+        guidance_status = (
+            status_labels_after_guidance[0].partition(":")[2].strip()
+            if isinstance(status_labels_after_guidance, tuple)
+            and len(status_labels_after_guidance) == 1
+            and not reply_round_changed else ""
+        )
+        guidance_review_evidence_valid = bool(
+            guidance_status in {"deploy-ready", "deploy-requested"}
+            and isinstance(state_before_guidance, dict)
+            and state_before_guidance.get("head_sha") == head
+            and isinstance(state_before_guidance.get("review_evidence"), dict)
+        )
+        # Bind any machine-derived guidance to its current projection/cache,
+        # including a concrete unavailable-machine diagnosis.
+        machine_guidance_sensitive = bool(
+            has_machine_approval_guidance or guidance_cache_keys
+        )
+        if machine_guidance_sensitive and (
                 (machine_guidance_sensitive and not guidance_cache_keys)
                 or any(self._cached_machine_adaptation(key) is None
                        for key in (guidance_cache_keys or []))):
-            message = self._safe_machine_guidance_reply(
+            message = await self._safe_machine_guidance_reply(
                 message, labels_after_guidance, state_before_guidance,
+                repo=repo, pr_number=pr_number, pr=pr,
+                review_evidence_valid=guidance_review_evidence_valid,
+                result=effective_result,
             )
+            safe_guidance_used = True
             visible_guidance_commands = self._visible_command_lines(message)
             has_machine_approval_guidance = False
             machine_guidance_sensitive = False
             guidance_cache_keys.clear()
-        if (syntax_error and machine_guidance_sensitive
+        if (machine_guidance_sensitive
                 and (not projection_before_guidance
                      or projection_before_guidance != projection_after_guidance)):
-            message = self._safe_machine_guidance_reply(
+            message = await self._safe_machine_guidance_reply(
                 message, labels_after_guidance, state_before_guidance,
+                repo=repo, pr_number=pr_number, pr=pr,
+                review_evidence_valid=guidance_review_evidence_valid,
+                result=effective_result,
             )
+            safe_guidance_used = True
             visible_guidance_commands = self._visible_command_lines(message)
             has_machine_approval_guidance = False
             machine_guidance_sensitive = False
             guidance_cache_keys.clear()
-        if syntax_error and machine_guidance_sensitive:
+        if machine_guidance_sensitive:
             try:
                 policy_status = self.policy.repo_policy_status(repo)
             except Exception:
@@ -14459,30 +14842,35 @@ class DeployController:
             if (not isinstance(policy_status, dict)
                     or policy_status.get("authorized") is not True
                     or policy_status.get("machines_configured") is not True):
-                message = self._safe_machine_guidance_reply(
+                message = await self._safe_machine_guidance_reply(
                     message, labels_after_guidance, state_before_guidance,
+                    repo=repo, pr_number=pr_number, pr=pr,
+                    review_evidence_valid=guidance_review_evidence_valid,
+                    result=effective_result,
                 )
+                safe_guidance_used = True
                 visible_guidance_commands = self._visible_command_lines(message)
                 has_machine_approval_guidance = False
                 machine_guidance_sensitive = False
                 guidance_cache_keys.clear()
-        if (has_machine_approval_guidance and not syntax_error
+        if (machine_guidance_sensitive
                 and (not projection_before_guidance
                      or projection_before_guidance != projection_after_guidance)):
-            if not rejected_reply:
-                self._record_command_reply_delivery(repo, pr_number, comment_id, False)
-                return False
-            message = self._safe_machine_guidance_reply(
+            message = await self._safe_machine_guidance_reply(
                 message, labels_after_guidance, state_before_guidance,
+                repo=repo, pr_number=pr_number, pr=pr,
+                review_evidence_valid=guidance_review_evidence_valid,
+                result=effective_result,
             )
+            safe_guidance_used = True
             visible_guidance_commands = self._visible_command_lines(message)
             has_machine_approval_guidance = False
             machine_guidance_sensitive = False
             if guidance_cache_keys is not None:
                 guidance_cache_keys.clear()
         review_evidence_for_final = None
-        review_invalid_fallback = None
-        if rejected_reply and has_machine_approval_guidance:
+        if (guidance_status in {"deploy-ready", "deploy-requested"}
+                and (machine_guidance_sensitive or rejected_reply)):
             has_current_review_snapshot = (
                 isinstance(state_before_guidance, dict)
                 and state_before_guidance.get("head_sha") == head
@@ -14491,21 +14879,25 @@ class DeployController:
             if has_current_review_snapshot:
                 review_evidence_for_final = state_before_guidance["review_evidence"]
             else:
-                message = self._safe_machine_guidance_reply(
+                message = await self._safe_machine_guidance_reply(
                     message, labels_after_guidance, state_before_guidance,
+                    repo=repo, pr_number=pr_number, pr=pr,
+                    result=effective_result,
                 )
+                safe_guidance_used = True
+                visible_guidance_commands = self._visible_command_lines(message)
                 has_machine_approval_guidance = False
                 machine_guidance_sensitive = False
                 if guidance_cache_keys is not None:
                     guidance_cache_keys.clear()
-            if has_current_review_snapshot:
-                review_invalid_fallback = self._safe_machine_guidance_reply(
-                    message, labels_after_guidance, state_before_guidance,
-                )
+        if safe_guidance_used:
+            try:
+                projection_after_guidance = self._machine_projection_version(repo)
+            except Exception:
+                projection_after_guidance = ""
         if final:
-            final_result = result
+            final_result = effective_result
             if final_result not in {"accepted", "rejected", "uncertain"}:
-                normalized_topic = topic.casefold().replace("_", "-")
                 final_result = (
                     "uncertain" if any(value in normalized_topic for value in (
                         "uncertain", "outcome-unknown", "result-unknown",
@@ -14524,17 +14916,18 @@ class DeployController:
                     expected_round_id=round_id,
                     expected_status_labels=status_labels_after_guidance,
                     expected_machine_projection_version=(
-                        projection_after_guidance if machine_guidance_sensitive else ""
+                        projection_after_guidance
+                        if machine_guidance_sensitive or safe_guidance_used else ""
                     ),
-                    expected_parse_error=parse_error if error else None,
+                    expected_parse_error=parse_error if rejected_reply else None,
                     expected_machine_adaptation_cache_keys=(
                         guidance_cache_keys
-                        if syntax_error and machine_guidance_sensitive else None
+                        if machine_guidance_sensitive else None
                     ),
                     expected_review_evidence=review_evidence_for_final,
-                    review_invalid_fallback_message=review_invalid_fallback,
                     expected_source_comment_identity=(
-                        source_comment_identity if syntax_error else None
+                        source_comment_identity
+                        if source_comment_identity is not None else None
                     ),
                 )
             finally:
@@ -14577,7 +14970,6 @@ class DeployController:
         expected_machine_adaptation_cache_keys: list[tuple] | None = None,
         expected_review_evidence: dict | None = None,
         expected_source_comment_identity: tuple[str, str, str] | None = None,
-        review_invalid_fallback_message: str | None = None,
     ) -> bool:
         """Post a final command reply bound to the source comment with the Codex C contract markers."""
         if (result not in {"accepted", "rejected", "uncertain"}
@@ -14674,17 +15066,67 @@ class DeployController:
             and final_state.get("head_sha") == final_head else
             make_round_id(final_head, comment_id)
         ) if isinstance(final_head, str) else ""
-        if (not isinstance(final_pr, dict)
-                or final_pr.get("number") != pr_number
-                or final_pr.get("state") != expected_pr_state
-                or final_pr.get("merged") != expected_pr_merged
-                or final_pr.get("draft") != expected_pr_draft
-                or final_head != expected_head
-                or final_state != expected_state
-                or final_round_id != expected_round_id
-                or final_status_labels != expected_status_labels):
-            logger.info("final command reply context changed %s#%s", repo, pr_number)
+        final_context_changed = (
+            not isinstance(final_pr, dict)
+            or final_pr.get("number") != pr_number
+            or final_pr.get("state") != expected_pr_state
+            or final_pr.get("merged") != expected_pr_merged
+            or final_pr.get("draft") != expected_pr_draft
+            or final_head != expected_head
+            or final_state != expected_state
+            or final_round_id != expected_round_id
+            or final_status_labels != expected_status_labels
+        )
+        if (not isinstance(final_pr, dict) or final_pr.get("state") != "open"
+                or final_pr.get("merged") or final_pr.get("draft")
+                or not isinstance(final_head, str)
+                or not re.fullmatch(r"[0-9a-f]{40}", final_head)):
+            logger.info("final command reply PR is no longer actionable %s#%s", repo, pr_number)
             return False
+        if final_context_changed:
+            same_bound_round = (
+                final_head == expected_head
+                and final_round_id == expected_round_id
+            )
+            if not same_bound_round:
+                logger.info(
+                    "final command reply context invalidated across HEAD or round %s#%s comment_id=%s",
+                    repo, pr_number, comment_id,
+                )
+                self._record_command_reply_delivery(
+                    repo, pr_number, comment_id, False,
+                )
+                return False
+            logger.info(
+                "final command reply context changed; rebuilding safe guidance %s#%s result=%s",
+                repo, pr_number, result,
+            )
+            safe_state = (
+                final_state if isinstance(final_state, dict)
+                and final_state.get("head_sha") == final_head else None
+            )
+            message = await self._safe_machine_guidance_reply(
+                message, final_labels, safe_state,
+                repo=repo, pr_number=pr_number, pr=final_pr,
+                review_evidence_valid=False, result=result,
+                allow_remote_upload_lookup=False,
+            )
+            expected_head = final_head
+            expected_state = final_state
+            expected_pr_state = final_pr.get("state")
+            expected_pr_merged = final_pr.get("merged")
+            expected_pr_draft = final_pr.get("draft")
+            expected_round_id = final_round_id
+            expected_status_labels = final_status_labels
+            expected_review_evidence = None
+            expected_machine_projection_version = ""
+            expected_machine_adaptation_cache_keys = None
+            review_context_confirmed = False
+            if result == "rejected":
+                qa = self._final_reply_qa(
+                    final_pr, final_labels, topic, message,
+                    expected_parse_error or "",
+                )
 
         def machine_guidance_failure() -> str:
             if expected_machine_projection_version:
@@ -14704,24 +15146,7 @@ class DeployController:
                 return "cache_expired"
             return ""
 
-        machine_failure = machine_guidance_failure()
-        if machine_failure:
-            logger.info(
-                "final machine guidance unavailable %s#%s comment_id=%s reason=%s",
-                repo, pr_number, comment_id, machine_failure,
-            )
-            if result != "rejected":
-                return False
-            message = self._safe_machine_guidance_reply(
-                message, final_labels, final_state,
-            )
-            qa = self._final_reply_qa(
-                final_pr, final_labels, topic, message,
-                expected_parse_error or "",
-            )
-            expected_machine_projection_version = ""
-            expected_machine_adaptation_cache_keys = None
-            expected_review_evidence = None
+        review_context_confirmed = False
         if expected_review_evidence is not None:
             review_state = final_state if isinstance(final_state, dict) else {}
             if (review_state.get("review_evidence") != expected_review_evidence
@@ -14729,25 +15154,46 @@ class DeployController:
                         repo, pr_number, expected_head, review_state, final_pr,
                         comments=comments,
                     )):
-                if not isinstance(review_invalid_fallback_message, str):
-                    logger.info(
-                        "final command reply review evidence changed %s#%s comment_id=%s",
-                        repo, pr_number, comment_id,
-                    )
-                    return False
                 logger.info(
                     "final command reply review evidence changed; using safe guidance %s#%s comment_id=%s",
                     repo, pr_number, comment_id,
                 )
-                message = review_invalid_fallback_message
+                message = await self._safe_machine_guidance_reply(
+                    message, final_labels, final_state,
+                    repo=repo, pr_number=pr_number, pr=final_pr,
+                    review_evidence_valid=False, result=result,
+                    allow_remote_upload_lookup=False,
+                )
                 expected_machine_projection_version = ""
                 expected_machine_adaptation_cache_keys = None
                 expected_review_evidence = None
+                review_context_confirmed = False
                 if result == "rejected":
                     qa = self._final_reply_qa(
                         final_pr, final_labels, topic, message,
                         expected_parse_error or "",
                     )
+            else:
+                review_context_confirmed = True
+        machine_failure = machine_guidance_failure()
+        if machine_failure:
+            logger.info(
+                "final machine guidance unavailable %s#%s comment_id=%s reason=%s",
+                repo, pr_number, comment_id, machine_failure,
+            )
+            message = await self._safe_machine_guidance_reply(
+                message, final_labels, final_state,
+                repo=repo, pr_number=pr_number, pr=final_pr,
+                review_evidence_valid=review_context_confirmed,
+                result=result, allow_remote_upload_lookup=False,
+            )
+            if result == "rejected":
+                qa = self._final_reply_qa(
+                    final_pr, final_labels, topic, message,
+                    expected_parse_error or "",
+                )
+            expected_machine_projection_version = ""
+            expected_machine_adaptation_cache_keys = None
         # Review-source revalidation performs GitHub awaits. Check machine
         # authorization and cache freshness afterward so syntax-error replies
         # can be downgraded using the latest local projection immediately
@@ -14758,18 +15204,154 @@ class DeployController:
                 "final machine guidance changed during Review revalidation %s#%s comment_id=%s reason=%s",
                 repo, pr_number, comment_id, machine_failure,
             )
-            if result != "rejected":
-                return False
-            message = self._safe_machine_guidance_reply(
+            message = await self._safe_machine_guidance_reply(
                 message, final_labels, final_state,
+                repo=repo, pr_number=pr_number, pr=final_pr,
+                review_evidence_valid=review_context_confirmed,
+                result=result, allow_remote_upload_lookup=False,
             )
-            qa = self._final_reply_qa(
-                final_pr, final_labels, topic, message,
-                expected_parse_error or "",
+            if result == "rejected":
+                qa = self._final_reply_qa(
+                    final_pr, final_labels, topic, message,
+                    expected_parse_error or "",
+                )
+            expected_machine_projection_version = ""
+            expected_machine_adaptation_cache_keys = None
+
+        # Review validation above may perform GitHub reads. Refresh the PR,
+        # hidden state and status once more at the write boundary; if they
+        # changed, keep the operation result truthful and rebuild only safe
+        # stage guidance from this latest snapshot.
+        try:
+            write_pr = await self.proxy.get_pr(repo, pr_number)
+            write_state = await self.proxy.read_hidden_state(repo, pr_number)
+            write_labels = await self.proxy.get_issue_labels(repo, pr_number)
+            write_origin = (
+                await self.proxy.get_comment(repo, comment_id)
+                if expected_source_comment_identity is not None else None
+            )
+        except Exception as exc:
+            logger.info(
+                "final command reply write-boundary context unavailable %s#%s reason=%s",
+                repo, pr_number, type(exc).__name__,
+            )
+            return False
+        if expected_source_comment_identity is not None:
+            write_user = write_origin.get("user") if isinstance(write_origin, dict) else None
+            write_source_identity = (
+                write_origin.get("body") if isinstance(write_origin, dict)
+                and isinstance(write_origin.get("body"), str) else None,
+                str(write_user.get("id", "")) if isinstance(write_user, dict) else "",
+                str(write_user.get("login", "")).casefold()
+                if isinstance(write_user, dict) else "",
+            )
+            if (not isinstance(write_origin, dict)
+                    or write_origin.get("id") != comment_id
+                    or write_origin.get("url") != expected_comment_url
+                    or write_origin.get("issue_url") != expected_issue_url
+                    or write_source_identity != expected_source_comment_identity):
+                logger.info(
+                    "final command reply source comment changed before write %s#%s comment_id=%s",
+                    repo, pr_number, comment_id,
+                )
+                return False
+        write_head = (
+            (write_pr.get("head") or {}).get("sha", "")
+            if isinstance(write_pr, dict) else ""
+        )
+        write_status_labels = tuple(sorted(
+            label for label in write_labels
+            if isinstance(label, str)
+            and label.casefold().startswith(STATUS_PREFIX.casefold())
+        )) if isinstance(write_labels, list) else None
+        write_round_id = (
+            round_id_for_state(write_state)
+            if isinstance(write_state, dict)
+            and write_state.get("head_sha") == write_head else
+            make_round_id(write_head, comment_id)
+        ) if isinstance(write_head, str) else ""
+        if (not isinstance(write_pr, dict) or write_pr.get("number") != pr_number
+                or write_pr.get("state") != "open" or write_pr.get("merged")
+                or write_pr.get("draft") or not isinstance(write_head, str)
+                or not re.fullmatch(r"[0-9a-f]{40}", write_head)):
+            logger.info(
+                "final command reply PR changed before write %s#%s", repo, pr_number,
+            )
+            return False
+        write_context_changed = (
+            write_head != expected_head
+            or write_state != expected_state
+            or write_round_id != expected_round_id
+            or write_status_labels != expected_status_labels
+        )
+        if write_context_changed:
+            same_bound_round = (
+                write_head == expected_head
+                and write_round_id == expected_round_id
+            )
+            if not same_bound_round:
+                logger.info(
+                    "final command reply write context invalidated across HEAD or round %s#%s comment_id=%s",
+                    repo, pr_number, comment_id,
+                )
+                self._record_command_reply_delivery(
+                    repo, pr_number, comment_id, False,
+                )
+                return False
+            logger.info(
+                "final command reply write-boundary context changed %s#%s result=%s",
+                repo, pr_number, result,
+            )
+            safe_state = (
+                write_state if isinstance(write_state, dict)
+                and write_state.get("head_sha") == write_head else None
+            )
+            message = await self._safe_machine_guidance_reply(
+                message, write_labels, safe_state,
+                repo=repo, pr_number=pr_number, pr=write_pr,
+                review_evidence_valid=False, result=result,
+                allow_remote_upload_lookup=False,
+            )
+            expected_head = write_head
+            expected_state = write_state
+            expected_pr_state = write_pr.get("state")
+            expected_pr_merged = write_pr.get("merged")
+            expected_pr_draft = write_pr.get("draft")
+            expected_round_id = write_round_id
+            expected_status_labels = write_status_labels
+            expected_review_evidence = None
+            expected_machine_projection_version = ""
+            expected_machine_adaptation_cache_keys = None
+            review_context_confirmed = False
+            if result == "rejected":
+                qa = self._final_reply_qa(
+                    write_pr, write_labels, topic, message,
+                    expected_parse_error or "",
+                )
+        # No approval command survives a changed-context fallback. When the
+        # snapshot stayed fixed, ensure its local authorization/cache binding
+        # is still current immediately before issuing the comment write.
+        machine_failure = machine_guidance_failure()
+        if machine_failure:
+            logger.info(
+                "final machine guidance changed at write boundary %s#%s comment_id=%s reason=%s",
+                repo, pr_number, comment_id, machine_failure,
+            )
+            message = await self._safe_machine_guidance_reply(
+                message, write_labels, write_state,
+                repo=repo, pr_number=pr_number, pr=write_pr,
+                review_evidence_valid=False, result=result,
+                allow_remote_upload_lookup=False,
             )
             expected_machine_projection_version = ""
             expected_machine_adaptation_cache_keys = None
             expected_review_evidence = None
+            review_context_confirmed = False
+            if result == "rejected":
+                qa = self._final_reply_qa(
+                    write_pr, write_labels, topic, message,
+                    expected_parse_error or "",
+                )
         body_parts = [comments_mod.BOT_MARKER, "", marker, result_marker, message]
         if isinstance(qa, dict) and qa:
             body_parts.append("<!-- deploy-approval-qa:" + json.dumps(qa, ensure_ascii=False) + " -->")
@@ -14809,16 +15391,119 @@ class DeployController:
             )
         return lines
 
-    def _safe_machine_guidance_reply(
-        self, message: str, labels, state: dict | None,
+    def _runtime_mismatch_detail_lines(
+        self, state: dict | None, checks: list[dict] | None = None, *,
+        historical: bool = False,
+    ) -> list[str]:
+        """Render persisted image drift without exposing internal component IDs."""
+        components = state.get("components", []) if isinstance(state, dict) else []
+        checks = checks if isinstance(checks, list) else self._confirmed_runtime_drift(state or {})
+        lines: list[str] = []
+        for check in checks:
+            if not isinstance(check, dict):
+                continue
+            component_label = self._component_summary_labels(
+                [check.get("component_id")], components,
+            ) or "相关组件"
+            machine = str(check.get("machine", "") or "机器")
+            ip_value = self._canonical_primary_ipv4(check.get("ip", ""))
+            target_image = str(check.get("target_image", "") or "未记录")
+            observed_image = str(check.get("observed_image", "") or "未读取")
+            checked_at = str(check.get("checked_at", "") or "").strip()
+            observation_label = "上次确认的实际运行镜像" if historical else "记录的实际运行镜像"
+            time_note = f"（检查时间：{comments_mod._escape(checked_at)}）" if checked_at else ""
+            address_note = f"（IP：`{ip_value}`）" if ip_value else ""
+            lines.append(
+                f"- 机器 `{comments_mod._escape(machine)}`{address_note}，"
+                f"{comments_mod._escape(component_label)}{time_note}：批准镜像 "
+                f"`{comments_mod._escape(target_image)}`；{observation_label} "
+                f"`{comments_mod._escape(observed_image)}`。"
+            )
+        return list(dict.fromkeys(lines))
+
+    @staticmethod
+    def _runtime_network_unavailable_bindings(groups: list[dict]) -> set[tuple[str, str]]:
+        """Return machine/component pairs that the latest Agent Core read could not reach."""
+        unavailable: set[tuple[str, str]] = set()
+        for group in groups if isinstance(groups, list) else []:
+            if not isinstance(group, dict):
+                continue
+            alias = group.get("alias")
+            if not isinstance(alias, str) or not alias:
+                continue
+            verified_ids = {
+                component_id
+                for endpoint in group.get("verified_endpoints", [])
+                if isinstance(endpoint, dict)
+                for component_id in endpoint.get("component_ids", [])
+                if isinstance(component_id, str) and component_id
+            }
+            required_ids = {
+                component_id for component_id in group.get(
+                    "required_component_ids", group.get("component_ids", []),
+                ) if isinstance(component_id, str) and component_id
+            }
+            diagnostics = [
+                item for item in group.get("endpoint_diagnostics", [])
+                if isinstance(item, dict)
+            ]
+            network_diagnostics = [
+                item for item in diagnostics
+                if str(item.get("status", "")).casefold()
+                in {"network_failed", "unavailable"}
+            ]
+            if (str(group.get("agent_core_status", "")).casefold()
+                    in {"network_failed", "unavailable"} and not verified_ids):
+                unavailable.update((alias, component_id) for component_id in required_ids)
+                continue
+            for diagnostic in network_diagnostics:
+                component_id = diagnostic.get("component_id")
+                affected_ids = (
+                    {component_id} if isinstance(component_id, str) and component_id
+                    else required_ids
+                )
+                unavailable.update(
+                    (alias, value) for value in affected_ids - verified_ids
+                )
+        return unavailable
+
+    async def _safe_machine_guidance_reply(
+        self, message: str, labels, state: dict | None, *,
+        repo: str = "", pr_number: int = 0, pr: dict | None = None,
+        review_evidence_valid: bool = False,
+        result: str = "rejected",
+        allow_remote_upload_lookup: bool = True,
     ) -> str:
-        """Drop unverified machine operations while retaining the lifecycle step."""
-        lead, separator, guidance = message.partition("\n\n")
-        if separator and guidance.startswith("原因："):
-            reason, _, guidance = guidance.partition("\n\n")
-            lead = f"{lead}\n\n{reason}"
-        elif not separator:
-            guidance = ""
+        """Remove stale machine commands and retain a concrete safe next step."""
+        blocks = message.split("\n\n")
+        if blocks and blocks[0].strip() == self._FAILURE_PREFIX:
+            reason_text = ""
+            if len(blocks) > 1 and blocks[1].startswith("原因："):
+                reason_text = blocks[1].partition("：")[2].strip()
+        else:
+            reason_text = blocks[0].strip() if blocks else ""
+        if not reason_text or reason_text == self._FAILURE_PREFIX:
+            reason_text = self._GENERIC_ERROR_REASON
+        if result == "rejected":
+            operation_text = next((block.strip() for block in blocks if block.strip()), "")
+        else:
+            # Keep the successful/uncertain result and supporting details
+            # (for example an evidence link), while removing the old final
+            # stage block and any now-stale approval commands from it.
+            result_blocks = blocks[:-1] if len(blocks) > 1 else blocks
+            kept_blocks = []
+            for block in result_blocks:
+                kept_lines = [
+                    line for line in block.splitlines()
+                    if not re.search(r"(?<![A-Za-z0-9_])/(?:approve_deploy|request_deploy)(?:[ \t]+|$)", line)
+                ]
+                cleaned = "\n".join(kept_lines).strip()
+                if cleaned:
+                    kept_blocks.append(cleaned)
+            operation_text = "\n\n".join(kept_blocks)
+        if operation_text == self._FAILURE_PREFIX or not operation_text:
+            operation_text = "命令结果仍在确认中。" if result == "uncertain" else "操作已经处理。"
+
         status_labels = [
             label for label in labels
             if isinstance(label, str)
@@ -14828,6 +15513,22 @@ class DeployController:
         if len(status_labels) == 1 and status_labels[0] in _ALLOWED_STATUS_LABELS:
             _, _, status = status_labels[0].partition(":")
             status = status.strip()
+        if status:
+            pr_head = (
+                (pr.get("head") or {}).get("sha", "")
+                if isinstance(pr, dict) else ""
+            )
+            state_head = state.get("head_sha") if isinstance(state, dict) else None
+            hidden_status = state.get("status") if isinstance(state, dict) else None
+            status_state_matches = (
+                state_head == pr_head
+                and (hidden_status == status
+                     or status == "acceptance-required"
+                     and hidden_status == "testing"
+                     and self._acceptance_request_is_pending(state))
+            )
+            if not status_state_matches:
+                status = ""
         try:
             runtime_drift = bool(self._confirmed_runtime_drift(state))
             identity_unconfirmed = bool(self._runtime_identity_unconfirmed(state))
@@ -14835,75 +15536,170 @@ class DeployController:
             runtime_drift = False
             identity_unconfirmed = False
 
+        policy_status = None
+        policy_projection_current = False
+        try:
+            if repo:
+                policy_status = self.policy.repo_policy_status(repo)
+                policy_projection_current = bool(self._machine_projection_version(repo))
+        except Exception:
+            pass
+
+        status_command = "请执行 `/deploy_status` 查询最新部署和机器状态。"
         if status == "review-required":
-            next_step = (
-                "请由 PR 作者执行 `/request_bot_review`，然后等待审核和构建结果。"
-            )
+            next_step = "请由 PR 作者执行 `/request_bot_review`，然后等待审核和构建结果。"
         elif status == "reviewing":
-            next_step = "审核和镜像构建正在进行，请等待完成；暂时不要部署。"
-        elif status in {"deploy-ready", "deploy-requested"}:
-            next_step = (
-                "当前阶段需要部署审批。请查看 PR Summary 中最新的机器状态和"
-                "可执行审批指引，再按已验证信息操作。"
-            )
-        elif status == "deploying":
-            next_step = "部署正在进行，请等待结果，不要重复提交审批或部署。"
-        elif status == "testing":
-            runtime_note = (
-                "已确认实际运行镜像与批准镜像不一致，需先按 PR Summary 最新指引处理。"
-                if runtime_drift else
-                "历史设备身份需要重新确认，请先查看 PR Summary 最新状态。"
-                if identity_unconfirmed else ""
-            )
-            if self._acceptance_request_is_pending(state):
-                next_step = (
-                    f"{runtime_note}测试附件上传完全可选，请使用本轮 PR Summary 显示的固定上传入口。"
-                    "验收申请已经提交，请等待结果；新的测试完成后执行 `/request_acceptance`。"
-                )
+            next_step = f"审核和镜像构建正在进行，请等待完成，暂时不要部署。{status_command}"
+        elif status == "deploy-ready":
+            if isinstance(policy_status, dict) and policy_status.get("authorized") is not True:
+                lines = ["当前仓库的机器授权不可用，暂时不能审批。"]
+            elif (isinstance(policy_status, dict)
+                  and policy_status.get("machines_configured") is not True):
+                lines = ["当前仓库没有有效的授权机器配置，暂时不能审批。"]
             else:
-                test_start = (
-                    "处理完成后可以开始测试。" if runtime_drift or identity_unconfirmed
-                    else "可以开始测试。"
+                lines = ["当前没有可确认的机器审批地址，暂时不能执行部署审批。"]
+            if (review_evidence_valid
+                    and policy_projection_current
+                    and isinstance(policy_status, dict)
+                    and policy_status.get("authorized") is True
+                    and policy_status.get("machines_configured") is True):
+                lines.append(
+                    "审核和仓库授权仍有效时，PR 作者可选择执行 `/request_deploy`；"
+                    "这是可选步骤，不是审批前置条件。"
                 )
-                next_step = (
-                    f"{runtime_note}{test_start}测试附件上传完全可选，请使用本轮 PR Summary 显示的固定上传入口。"
-                    "测试完成后执行 `/request_acceptance` 申请验收。"
-                )
-        elif status == "acceptance-required":
-            runtime_note = (
-                "已确认实际运行镜像与批准镜像不一致，请先按 PR Summary 最新指引处理。"
-                if runtime_drift else
-                "历史设备身份需要重新确认，请查看 PR Summary 最新状态。"
-                if identity_unconfirmed else ""
-            )
-            next_step = (
-                f"{runtime_note}请由有权限的验收人完成验收后执行 `/record_test result=pass`，"
-                "验收未通过则执行 `/record_test result=fail`。"
-            )
-        elif status == "succeeded":
+            lines.append(status_command)
+            next_step = "\n".join(lines)
+        elif status == "deploy-requested":
+            if isinstance(policy_status, dict) and policy_status.get("authorized") is not True:
+                blocker = "当前仓库机器授权不可用，暂时不能审批。"
+            elif (isinstance(policy_status, dict)
+                  and policy_status.get("machines_configured") is not True):
+                blocker = "当前仓库没有有效的授权机器配置，暂时不能审批。"
+            else:
+                blocker = "当前没有可确认的审批地址。"
+            next_step = f"部署申请已经提交，{blocker}不要重复申请。{status_command}"
+        elif status == "deploying":
+            next_step = f"部署正在进行，请等待完成，不要重复审批。{status_command}"
+        elif status == "testing":
             if runtime_drift:
+                historical_details = self._runtime_mismatch_detail_lines(
+                    state, historical=True,
+                )
                 next_step = (
-                    "验收已通过，但检测到运行镜像差异；请查看 PR Summary 中最新机器状态，"
-                    "再按当前验证结果处理。"
+                    "上次检查记录曾发现运行镜像差异，但当前状态尚未重新确认；"
+                    "不能把旧记录当作本次检查结果。\n"
+                    + "\n".join(historical_details)
+                    + f"\n确认前暂不申请验收。{status_command}"
                 )
             elif identity_unconfirmed:
                 next_step = (
-                    "验收已通过，但历史设备身份需要重新确认；"
-                    "请查看 PR Summary 中最新机器状态后再操作。"
+                    "历史设备身份需要重新确认，暂时不要申请验收。"
+                    f"{status_command}"
                 )
             else:
-                next_step = "验收已经通过，可以按照仓库流程合并 PR。"
+                upload_url = ""
+                command = state.get("command", {}) if isinstance(state, dict) else {}
+                approval_comment_id = (
+                    int(command.get("comment_id", 0) or 0)
+                    if isinstance(command, dict) else 0
+                )
+                if (allow_remote_upload_lookup and repo and pr_number > 0
+                        and isinstance(state, dict)
+                        and approval_comment_id > 0):
+                    try:
+                        upload_url = await self._current_testing_upload_url(
+                            repo, pr_number,
+                            head_sha=str(state.get("head_sha", "") or ""),
+                            round_id=round_id_for_state(state),
+                            approval_comment_id=approval_comment_id,
+                        )
+                    except Exception:
+                        upload_url = ""
+                if not upload_url and repo and pr_number > 0:
+                    try:
+                        upload_url = comments_mod._configured_upload_page_url(
+                            repo, pr_number,
+                        )
+                    except Exception:
+                        upload_url = ""
+                upload_guidance = (
+                    f"本轮固定 PR 上传入口：{upload_url}。"
+                    if upload_url else
+                    "本轮固定 PR 上传入口显示在 PR Summary 中。"
+                )
+                if self._acceptance_request_is_pending(state):
+                    next_step = (
+                        f"{upload_guidance}视频和图片完全可选，不影响验收。"
+                        "验收申请已经提交，请等待验收结果。"
+                    )
+                else:
+                    next_step = (
+                        f"{upload_guidance}视频和图片完全可选，不影响验收。"
+                        "测试完成后由机器负责人执行 `/request_acceptance`。"
+                    )
+        elif status == "acceptance-required":
+            if runtime_drift:
+                historical_details = self._runtime_mismatch_detail_lines(
+                    state, historical=True,
+                )
+                next_step = (
+                    "上次检查记录曾发现运行镜像差异，但当前状态尚未重新确认；"
+                    "不能把旧记录当作本次检查结果。\n"
+                    + "\n".join(historical_details)
+                    + f"\n确认前暂不记录验收结果。{status_command}"
+                )
+            else:
+                _configured, reviewers = self._eligible_acceptance_reviewers(repo, pr)
+                if reviewers:
+                    reviewer_text = "当前有权限的验收账号：" + "、".join(reviewers) + "。"
+                    next_step = (
+                        f"{reviewer_text}验收通过（pass）执行 `/record_test result=pass`；"
+                        f"验收未通过（fail）执行 `/record_test result=fail`。{status_command}"
+                    )
+                else:
+                    next_step = (
+                        "当前仓库没有可确认的授权验收账号，请联系仓库维护者配置。"
+                        + status_command
+                    )
+        elif status == "succeeded":
+            if runtime_drift:
+                historical_details = self._runtime_mismatch_detail_lines(
+                    state, historical=True,
+                )
+                next_step = (
+                    "验收已经通过。上次检查记录曾发现运行镜像差异，但当前状态尚未重新确认；"
+                    "不能把旧记录当作本次检查结果。\n"
+                    + "\n".join(historical_details)
+                    + f"\n无需重复验收；{status_command}"
+                )
+            elif identity_unconfirmed:
+                next_step = (
+                    "验收已经通过；历史设备身份需要重新确认，但这不代表镜像不一致。"
+                    f"无需重复执行部署或验收。{status_command}"
+                )
+            else:
+                next_step = "验收已经通过，无需重复部署或验收；可以按照仓库流程合并 PR。"
         elif status == "failed":
-            failure_lines = guidance.split("请先按失败信息", 1)[0].splitlines()
-            failure_line = failure_lines[0].strip() if failure_lines else ""
-            if "本轮部署失败" not in failure_line:
-                failure_line = "本轮部署失败。"
-            next_step = (
-                f"{failure_line}请按失败信息修复，并查看 PR Summary 中最新机器状态和后续指引。"
-            )
+            test_result = state.get("test_result") if isinstance(state, dict) else None
+            command = state.get("command", {}) if isinstance(state, dict) else {}
+            phase = command.get("phase") if isinstance(command, dict) else ""
+            if phase in {"executing", "uncertain"}:
+                next_step = f"部署结果仍在确认中，请勿重复审批或部署。{status_command}"
+            elif test_result == "fail":
+                next_step = (
+                    "本轮验收未通过。请修复问题并提交新 commit；新提交需要重新审核和构建，"
+                    "然后由 PR 作者执行 `/request_bot_review`，之后按新一轮状态操作。"
+                )
+            else:
+                next_step = (
+                    "本轮部署失败，请先根据失败信息修复原因。当前没有确认可执行的恢复审批地址；"
+                    f"请先查询状态：`/deploy_status`。"
+                )
         else:
-            next_step = "请查看 PR Summary 中最新状态后再操作。"
-        return self._format_user_reply(lead, next_step)
+            next_step = f"当前流程状态暂时无法确认。{status_command}"
+        if result == "rejected":
+            return self._format_user_reply(self._failure_lead(reason_text), next_step)
+        return f"{operation_text}\n\n{next_step}"
 
     def _final_reply_qa(
         self, pr: dict, labels, topic: str, message: str,
@@ -15014,7 +15810,7 @@ class DeployController:
 
     def _acceptance_reviewer_guidance(
         self, repo: str, pr: dict | None, reviewers_configured: bool,
-        eligible_reviewers: list[str],
+        eligible_reviewers: list[str], *, mention: bool = True,
     ) -> str:
         """Describe repo-scoped acceptance authorization in user-facing terms."""
         if self._is_test_only_pr(pr):
@@ -15035,14 +15831,16 @@ class DeployController:
             pr_author = (pr_user.get("login") or "").strip() if isinstance(pr_user, dict) else ""
             author_match = next((r for r in valid_reviewers if r.casefold() == pr_author.casefold()), None) if pr_author else None
             if author_match:
-                return f"测试阶段验收由 @{author_match} 执行（当前仓库验收名单：{whitelist_display}）。"
+                display_author = f"@{author_match}" if mention else author_match
+                return f"测试阶段验收由 {display_author} 执行（当前仓库验收名单：{whitelist_display}）。"
             test_account_display = f"当前测试账号 {pr_author}" if pr_author else "当前 PR 作者"
             if not reviewers_configured:
                 return f"当前仓库没有配置验收账号，{test_account_display} 没有验收权限。测试阶段不提醒其他账号。"
             return f"{test_account_display} 未在当前仓库验收名单中（当前验收名单：{whitelist_display}），没有验收权限。测试阶段不提醒其他账号。"
         if eligible_reviewers:
             return "验收由这些 GitHub 账号执行：" + " ".join(
-                f"@{reviewer}" for reviewer in eligible_reviewers
+                f"@{reviewer}" if mention else reviewer
+                for reviewer in eligible_reviewers
             )
         if not reviewers_configured:
             return "目前没有可确认的验收账号，请联系仓库维护者检查验收名单。"
@@ -15062,7 +15860,7 @@ class DeployController:
         ("IP_CONFLICT",
          "飞书设备 IP 存在冲突，冲突地址不会用于连接或生成命令。"),
         ("MACHINE_CONFIGURATION_CHANGED",
-         "机器配置在验证期间发生变化，请等待下一轮重新验证。"),
+         "机器状态刚刚发生变化，目前无法确认其可用性。"),
         ("MACHINE_IDENTITY_MISMATCH",
          "机器身份与当前仓库策略不匹配；请联系仓库维护者核对。"),
         ("OWNER_NOT_CONFIGURED",
@@ -15072,11 +15870,11 @@ class DeployController:
         ("AGENT_CORE_AUTH_FAILED",
          "Agent Core 鉴权失败；请检查设备凭证配置。"),
         ("AGENT_CORE_NETWORK_FAILED",
-         "Agent Core 网络连接失败；请检查设备网络后重试。"),
+         "设备网络暂时不可达，Agent Core 连接超时；当前不能读取运行状态。"),
         ("AGENT_CORE_UNAVAILABLE",
          "机器暂时无法连接，请稍后重试。"),
         ("AGENT_CORE_UNKNOWN",
-         "机器连接状态还没有确认；审批时会先做一次只读检查。"),
+         "目前无法确认机器连接状态，暂时不能审批；请稍后重试。"),
         ("TARGET_UNSUPPORTED",
          "机器不支持本次部署的组件类型。"),
         ("PLATFORM_MISMATCH",
@@ -15090,27 +15888,123 @@ class DeployController:
         ("COMPONENT_INCOMPATIBLE",
          "Agent Core 未确认本次组件运行实例，不能为该组件生成命令。"),
         ("PRIMARY_IP_AMBIGUOUS",
-         "同一个主 IP 对应了多台机器，暂时无法安全选择。"),
+         "机器地址存在冲突，暂时无法安全审批。"),
     )
 
-    def _machine_blocking_summary(self, groups: list[dict]) -> list[str]:
-        """Explain why no approval command exists without dumping every machine."""
+    def _machine_blocking_summary(
+        self, groups: list[dict], components: list[dict] | None = None,
+        *, pr: dict | None = None,
+    ) -> list[str]:
+        """Explain current machine blockers without turning checked IPs into commands."""
         if not groups:
-            return ["暂时读取不到机器清单，因此没有生成审批命令。"]
+            return ["当前没有可确认的授权机器，暂时不能执行审批。"]
         present: set[str] = set()
+        per_machine: list[str] = []
+        requested_ids = {
+            item.get("component_id") for item in components or []
+            if isinstance(item, dict) and isinstance(item.get("component_id"), str)
+        }
+        test_author = ""
+        if self._is_test_only_pr(pr):
+            user = pr.get("user", {}) if isinstance(pr, dict) else {}
+            test_author = str(user.get("login", "") or "").strip() \
+                if isinstance(user, dict) else ""
+        diagnostic_reasons = {
+            "network_failed": "设备网络暂时不可达，Agent Core 连接超时；当前不能审批。",
+            "unavailable": "设备当前无法连接，运行状态尚未读取；当前不能审批。",
+            "authentication_failed": "设备鉴权失败，当前不能审批。",
+            "credential_missing": "设备访问凭证未配置，当前不能审批。",
+            "runtime_incompatible": "Agent Core 未确认本次组件兼容，当前不能审批。",
+            "unknown": "设备运行状态尚未确认，当前不能审批。",
+            "not_checked": "当前检查时间内未能确认设备状态，暂时不能审批。",
+            "incompatible": "设备身份或组件兼容性未通过当前校验，当前不能审批。",
+        }
         for group in groups:
             if not isinstance(group, dict):
                 continue
+            reasons = {
+                str(value or "").strip().upper()
+                for value in group.get("blocking_reasons", [])
+                if isinstance(value, str)
+            }
+            compatible_ids = {
+                value for value in group.get("compatible_component_ids", [])
+                if isinstance(value, str)
+            } if isinstance(group.get("compatible_component_ids", []), (list, tuple, set)) else set()
+            if requested_ids and compatible_ids and not requested_ids.intersection(compatible_ids):
+                continue
+            # Avoid dumping machines that are statically incompatible with
+            # every requested component; retain identity/network blockers for
+            # configured candidates that need an owner to restore access.
+            if reasons.intersection({
+                    "TARGET_UNSUPPORTED", "PLATFORM_MISMATCH", "PLATFORM_UNVERIFIED",
+                    "VARIANT_MISMATCH", "DRIVER_PATH_MISMATCH",
+                    "COMPONENT_INCOMPATIBLE",
+            }) and not requested_ids.intersection(compatible_ids):
+                continue
+            alias = str(group.get("alias", "") or "").strip()
+            component_label = self._component_summary_labels(
+                sorted(compatible_ids.intersection(requested_ids) or compatible_ids),
+                components,
+            )
+            owners = self._runtime_transition_owner_labels(
+                group.get("owners", []) if isinstance(group.get("owners"), list) else [],
+            )
+            if test_author:
+                owners = [owner for owner in owners
+                          if owner.casefold() == test_author.casefold()]
+            statuses = {
+                str(item.get("status", "")).strip().casefold()
+                for item in group.get("endpoint_diagnostics", [])
+                if isinstance(item, dict)
+            }
+            detail = next((diagnostic_reasons[status]
+                           for status in (
+                               "network_failed", "unavailable", "authentication_failed",
+                               "credential_missing", "runtime_incompatible", "unknown",
+                               "not_checked", "incompatible",
+                           ) if status in statuses), "")
+            if not detail:
+                detail = next((guidance for reason, guidance in self._MACHINE_BLOCKING_GUIDANCE
+                               if reason in reasons),
+                              "当前没有通过验证的审批地址。")
+            fields = [f"机器 `{comments_mod._escape(alias or '未知机器')}`"]
+            if component_label:
+                fields.append(f"兼容组件：{comments_mod._escape(component_label)}")
+            if owners:
+                fields.append(f"负责人：{'、'.join(owners)}")
+            per_machine.append(f"- {'；'.join(fields)}：{detail}")
+            if (test_author and test_author in owners
+                    and statuses.intersection({"network_failed", "unavailable"})):
+                per_machine.append(f"  - 请测试作者 `{test_author}` 检查设备连接。")
+            elif owners and statuses.intersection({"network_failed", "unavailable"}):
+                per_machine.append(
+                    f"  - 请机器负责人 `{owners[0]}` 检查设备连接。"
+                )
+
+            diagnostic_lines: set[str] = set()
+            for diagnostic in group.get("endpoint_diagnostics", []):
+                if not isinstance(diagnostic, dict):
+                    continue
+                ip_value = self._canonical_primary_ipv4(diagnostic.get("ip", ""))
+                status = str(diagnostic.get("status", "")).strip().casefold()
+                if ip_value and status in diagnostic_reasons:
+                    diagnostic_lines.add(
+                        f"  - 检查地址 `{ip_value}`：{diagnostic_reasons[status]}"
+                        "该地址未通过验证，不能用于审批。"
+                    )
+            per_machine.extend(sorted(diagnostic_lines))
             for reason in group.get("blocking_reasons", []) or []:
                 if isinstance(reason, str):
                     present.add(reason)
+        if per_machine:
+            return ["当前没有通过实时检查、可执行审批的机器：", *per_machine]
         if not present:
             return ["当前没有可以审批的兼容机器；请联系仓库维护者检查机器配置。"]
-        lines = ["当前没有可以执行的审批命令："]
-        for reason, guidance in self._MACHINE_BLOCKING_GUIDANCE:
-            if reason in present:
-                lines.append(f"- {guidance}")
-        return lines
+        return ["当前没有可以执行的审批命令：", *[
+            guidance for reason, guidance in self._MACHINE_BLOCKING_GUIDANCE
+            if reason in present
+        ]]
 
     @staticmethod
     def _component_summary_labels(
@@ -15133,9 +16027,9 @@ class DeployController:
                 elif target and variant:
                     label = f"{target} {variant}"
                 else:
-                    label = target or component_id[:8]
+                    label = target or variant or "相关组件"
             else:
-                label = str(component_id)[:8]
+                label = "相关组件"
             if label and label not in labels:
                 labels.append(label)
         return "、".join(labels)
@@ -15150,8 +16044,9 @@ class DeployController:
         seen_endpoint_commands: set[tuple[str, str, tuple[str, ...]]] = set()
         verified_groups = (
             groups if groups_verified and isinstance(groups, list) else
-            await self._machine_groups_verify_endpoints(
+            await self._machine_groups_verify_endpoints_for_guidance(
                 groups if isinstance(groups, list) else [], repo, components,
+                time.monotonic() + COMMAND_GUIDANCE_MACHINE_PROBE_BUDGET_SECONDS,
             )
         )
         for group in verified_groups:
@@ -15200,8 +16095,15 @@ class DeployController:
                 if isinstance(owner, str) and _LOGIN_RE.fullmatch(owner.strip())
                 and not owner.strip().casefold().endswith("[bot]")
             }, key=str.casefold)
+            if test_only:
+                pr_user = pr.get("user", {}) if isinstance(pr, dict) else {}
+                pr_author = (str(pr_user.get("login", "") or "").strip()
+                             if isinstance(pr_user, dict) else "")
+                valid_owners = [owner for owner in valid_owners
+                                if pr_author and owner.casefold() == pr_author.casefold()]
             can_mention_owners = (
                 mention_owners
+                and (not test_only or bool(valid_owners))
                 and group.get("repo_authorized") is True
                 and group.get("approval_available") is True
                 and bool(group.get("component_ids"))
@@ -15258,111 +16160,16 @@ class DeployController:
         }, key=str.casefold)
 
     async def _approval_command_guidance(self, repo: str, pr_number: int, *, detail: bool = False) -> str:
-        """Build executable approval guidance from the current trusted lifecycle."""
-        try:
-            pr = await self.proxy.get_pr(repo, pr_number)
-            if (not isinstance(pr, dict) or pr.get("state") != "open"
-                    or pr.get("merged") or pr.get("draft")):
-                return "这个 PR 目前不能部署，审批命令暂时不可用。"
-            head = pr.get("head", {}).get("sha", "")
-            state = await self.proxy.read_hidden_state(repo, pr_number)
-            if (not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}", head)
-                    or not isinstance(state, dict) or state.get("head_sha") != head):
-                return "PR 的提交或部署进度已经变化，请等 PR Summary 更新后再操作。"
-            status = state.get("status", "")
-            if status not in {
-                    "deploy-ready", "deploy-requested", "testing",
-                    "succeeded", "failed"}:
-                return "当前阶段还不能部署审批，请等 PR Summary 更新后再操作。"
-            review_evidence = state.get("review_evidence")
-            components = state.get("components")
-            if (not isinstance(review_evidence, dict) or not isinstance(components, list)
-                    or not await self._fresh_review_evidence_matches_state(
-                        repo, pr_number, head, review_evidence,
-                        expected_components=components,
-                    )):
-                return "当前提交的审核和构建结果还不能确认，请等 PR Summary 更新。"
-            if status in {"testing", "succeeded", "failed"}:
-                drift_commands = await self._runtime_drift_command_lines(
-                    state, repo, pr_number=pr_number,
-                )
-                if drift_commands:
-                    return "已确认运行镜像需要重新部署，请使用对应机器的审批命令：\n" + "\n".join(
-                        f"`{command}`" for command in drift_commands
-                    )
-                checks = state.get("runtime_checks", [])
-                unreadable = self._runtime_unreadable_lines(checks)
-                if unreadable:
-                    if not detail:
-                        return (
-                            "目前无法确认机器上的运行镜像，因此暂时不能判断是否需要重新部署。"
-                            "请等待下一次状态检查，或联系机器负责人确认机器可以正常读取。"
-                        )
-                    return "\n".join([
-                        "目前无法确认机器上的运行镜像，暂时不能判断是否需要重新部署。",
-                        *unreadable,
-                    ])
-                return "机器上已经在运行本次批准的镜像，不需要重新部署。"
-            if status == "deploy-requested" and state.get("runtime_redeploy"):
-                drift_commands = await self._runtime_drift_command_lines(
-                    state, repo, pr_number=pr_number,
-                )
-                if not drift_commands:
-                    unreadable = self._runtime_unreadable_lines(
-                        state.get("runtime_checks", []),
-                    )
-                    if unreadable:
-                        if not detail:
-                            return (
-                                "目前无法确认机器的运行镜像，因此还不能生成重新审批命令。"
-                                "请等待下一次状态检查，或联系机器负责人确认机器可以正常读取。"
-                            )
-                        return "\n".join([
-                            "目前无法确认机器的运行镜像，因此还不能生成重新审批命令。",
-                            *unreadable,
-                        ])
-                    return "目前还没有确认到需要重新部署的镜像差异，请等状态更新。"
-                return "这台机器需要重新部署，请使用对应的审批命令：\n" + "\n".join(
-                    f"`{command}`" for command in drift_commands
-                )
-            if status not in {"deploy-ready", "deploy-requested"}:
-                return "当前阶段还不能部署审批，请等 PR Summary 更新后再操作。"
-            deployed_ids = _component_id_set(state.get("deployments", []))
-            remaining = [
-                component for component in components
-                if isinstance(component, dict)
-                and component.get("component_id") not in deployed_ids
-            ]
-            groups = self._get_machine_groups_for_components(remaining, repo)
-            command_lines = await self._machine_notice_lines(
-                groups, repo, mention_owners=False,
-                test_only=self._is_test_only_pr(pr), components=remaining,
-            )
-            if not command_lines:
-                return "\n".join(self._machine_blocking_summary(groups))
-            lines = ["可以执行的机器审批命令：", *command_lines]
-            required_ids = {
-                component.get("component_id") for component in remaining
-                if isinstance(component, dict) and isinstance(component.get("component_id"), str)
-            }
-            full_groups = [
-                group for group in groups
-                if self._has_verified_endpoint_covering(group, required_ids)
-            ]
-            if status == "deploy-ready" and len(full_groups) == 1:
-                lines.append("只有一台机器完整适配全部组件，也可以直接执行 `/approve_deploy`。")
-            elif len(full_groups) > 1:
-                lines.append("多台机器完整适配，请从上方选择对应的审批命令。")
-            return "\n".join(lines)
-        except Exception as exc:
-            logger.warning("approval guidance unavailable %s#%s exception=%s",
-                           repo, pr_number, type(exc).__name__)
-            return "目前无法确认可用的机器，请先查看 PR Summary 再操作。"
+        """Keep approval guidance on the same state-bound path as all replies."""
+        return await self._lifecycle_next_action_guidance(
+            repo, pr_number, detail=detail,
+        )
 
     async def _lifecycle_next_action_guidance(
         self, repo: str, pr_number: int, *, detail: bool = True,
         _retry_count: int = 0, cache_only: bool = False,
         cache_validation_keys: list[tuple] | None = None,
+        machine_probe_deadline: float | None = None,
     ) -> str:
         """Return next-step guidance from the current GitHub status label.
 
@@ -15371,11 +16178,11 @@ class DeployController:
         """
         status_unavailable = (
             "暂时无法确认最新流程进度，因此不能安全判断下一步。"
-            "请等待 PR Summary 同步；确认前不要重复提交部署。"
+            "请执行 `/deploy_status` 查询当前状态；确认前不要重复提交部署。"
         )
         status_sync_conflict = (
             "当前代码进度与可信部署记录暂时不一致，无法安全生成下一步操作。"
-            "请等待 PR Summary 同步后再操作。"
+            "请执行 `/deploy_status` 查询当前状态后再操作。"
         )
         tick = chr(96)
         cache_validation_keys = (
@@ -15386,6 +16193,26 @@ class DeployController:
         cache_status = ""
         cache_components: list[dict] = []
         verified_guidance_groups: list[dict] = []
+
+        async def retry_with_current_context() -> str:
+            # A changed HEAD/status/projection invalidates keys from the prior
+            # attempt. Preserve the caller's list, but bind it only to the retry.
+            cache_validation_keys.clear()
+            return await self._lifecycle_next_action_guidance(
+                repo, pr_number, detail=detail,
+                _retry_count=_retry_count + 1,
+                cache_only=cache_only,
+                cache_validation_keys=cache_validation_keys,
+                machine_probe_deadline=machine_probe_deadline,
+            )
+
+        def current_machine_probe_deadline() -> float:
+            nonlocal machine_probe_deadline
+            if machine_probe_deadline is None:
+                machine_probe_deadline = (
+                    time.monotonic() + COMMAND_GUIDANCE_MACHINE_PROBE_BUDGET_SECONDS
+                )
+            return machine_probe_deadline
 
         def parse_status_labels(labels):
             status_labels = [
@@ -15422,25 +16249,17 @@ class DeployController:
             args = args if isinstance(args, dict) else {}
             if phase in {"executing", "uncertain"}:
                 return (
-                    "部署正在进行或结果仍在确认。请等待机器状态更新，"
-                    "不要重复提交审批或部署请求。"
+                    "部署正在进行或结果仍在确认。请等待完成，不要重复提交审批或部署请求。"
+                    "可执行 `/deploy_status` 查询进度。"
                 )
             if phase == "completed" and args.get("preflight_pending") is True:
                 return (
                     "部署前检查仍在进行，目前尚未发送部署请求。"
-                    "请等待 PR Summary 更新，不要重复提交审批。"
+                    "请等待完成，不要重复提交审批；可执行 `/deploy_status` 查询进度。"
                 )
             return ""
 
         async def confirm_machine_guidance():
-            if cache_only:
-                if any(self._cached_machine_adaptation(key) is None
-                       for key in cache_validation_keys):
-                    return (
-                        "机器验证缓存已过期，为避免显示旧地址，"
-                        "请查看 PR Summary 中最新的机器状态和审批命令。"
-                    )
-                return ""
             final_pr = await self.proxy.get_pr(repo, pr_number)
             if (not isinstance(final_pr, dict) or final_pr.get("state") != "open"
                     or final_pr.get("merged") or final_pr.get("draft")):
@@ -15455,10 +16274,7 @@ class DeployController:
                 return status_unavailable
             if final_head != head or final_lifecycle_status != lifecycle_status:
                 if _retry_count < 1:
-                    return await self._lifecycle_next_action_guidance(
-                        repo, pr_number, detail=detail,
-                        _retry_count=_retry_count + 1,
-                    )
+                    return await retry_with_current_context()
                 return status_unavailable
 
             final_state = await self.proxy.read_hidden_state(repo, pr_number)
@@ -15496,10 +16312,7 @@ class DeployController:
             )
             if any(final_state.get(key) != state.get(key) for key in business_keys):
                 if _retry_count < 1:
-                    return await self._lifecycle_next_action_guidance(
-                        repo, pr_number, detail=detail,
-                        _retry_count=_retry_count + 1,
-                    )
+                    return await retry_with_current_context()
                 return status_sync_conflict
             if lifecycle_status in {"deploy-ready", "deploy-requested"}:
                 components = final_state.get("components", [])
@@ -15515,15 +16328,20 @@ class DeployController:
                     latest_policy_status = self.policy.repo_policy_status(repo)
                 except Exception:
                     return status_unavailable
-                if (latest_projection != machine_projection_version
-                        or not isinstance(latest_policy_status, dict)
-                        or latest_policy_status.get("authorized") is not True
-                        or latest_policy_status.get("machines_configured") is not True):
+                if (not isinstance(latest_policy_status, dict)
+                        or latest_policy_status.get("authorized") is not True):
+                    return (
+                        "当前仓库的机器授权不可用，暂时不能执行部署审批。"
+                        "请执行 `/deploy_status` 查询状态。"
+                    )
+                if latest_policy_status.get("machines_configured") is not True:
+                    return (
+                        "当前仓库没有有效的授权机器配置，暂时不能执行部署审批。"
+                        "请执行 `/deploy_status` 查询状态。"
+                    )
+                if latest_projection != machine_projection_version:
                     if _retry_count < 1:
-                        return await self._lifecycle_next_action_guidance(
-                            repo, pr_number, detail=detail,
-                            _retry_count=_retry_count + 1,
-                        )
+                        return await retry_with_current_context()
                     return status_unavailable
                 latest_groups = self._cached_machine_adaptation(machine_cache_key)
                 if latest_groups is None or latest_groups != verified_guidance_groups:
@@ -15541,10 +16359,7 @@ class DeployController:
                 try:
                     if self._machine_projection_version(repo) != machine_projection_version:
                         if _retry_count < 1:
-                            return await self._lifecycle_next_action_guidance(
-                                repo, pr_number, detail=detail,
-                                _retry_count=_retry_count + 1,
-                            )
+                            return await retry_with_current_context()
                         return status_unavailable
                     if machine_cache_key is not None:
                         latest_groups = self._cached_machine_adaptation(machine_cache_key)
@@ -15563,14 +16378,27 @@ class DeployController:
         async def confirmed_runtime_exception_guidance(
             *, accepted: bool, include_identity: bool = True,
         ) -> str:
-            """Explain confirmed drift or identity changes using current safe IPs."""
+            """Explain confirmed drift using current safe IPs and image details."""
             nonlocal machine_projection_version
             drift_checks = self._confirmed_runtime_drift(state)
             identity_checks = (
                 self._runtime_identity_unconfirmed(state) if include_identity else []
             )
+            unconfirmed_bindings = {
+                (str(check.get("machine", "") or ""),
+                 str(check.get("component_id", "") or ""))
+                for check in self._runtime_identity_unconfirmed(state)
+                if isinstance(check, dict)
+            }
+            drift_checks = [
+                check for check in drift_checks
+                if (str(check.get("machine", "") or ""),
+                    str(check.get("component_id", "") or ""))
+                not in unconfirmed_bindings
+            ]
             if not drift_checks and not identity_checks:
                 return ""
+            previous_cache_key_count = len(cache_validation_keys)
             try:
                 machine_projection_version = self._machine_projection_version(repo)
                 commands = list(dict.fromkeys(
@@ -15578,24 +16406,71 @@ class DeployController:
                         state, repo, pr_number=pr_number,
                         allow_live_probe=not cache_only,
                         cache_validation_keys=cache_validation_keys,
+                        machine_probe_deadline=current_machine_probe_deadline(),
                     ),
                 ))
             except Exception:
                 machine_projection_version = ""
                 commands = []
 
+            checked_groups = [
+                groups for key in cache_validation_keys[previous_cache_key_count:]
+                if (groups := self._cached_machine_adaptation(key)) is not None
+            ]
+            network_unavailable = self._runtime_network_unavailable_bindings(
+                [group for groups in checked_groups for group in groups],
+            )
+            network_unavailable_checks = [
+                check for check in drift_checks
+                if (str(check.get("machine", "") or ""),
+                    str(check.get("component_id", "") or ""))
+                in network_unavailable
+            ]
+            drift_checks = [
+                check for check in drift_checks
+                if (str(check.get("machine", "") or ""),
+                    str(check.get("component_id", "") or ""))
+                not in network_unavailable
+            ]
+            if not drift_checks and network_unavailable_checks:
+                historical_details = self._runtime_mismatch_detail_lines(
+                    state, network_unavailable_checks, historical=True,
+                )
+                return (
+                    "上次检查曾确认运行镜像与批准镜像不同：\n"
+                    + "\n".join(historical_details)
+                    + "\n当前设备网络暂时不可达，无法读取现在的运行镜像；"
+                    "这次没有重新确认镜像差异。"
+                    "请执行 `/deploy_status` 查询机器状态，网络恢复后会重新检查。"
+                )
+
             accepted_prefix = "验收已通过，但" if accepted else ""
             if drift_checks:
+                detail_lines = self._runtime_mismatch_detail_lines(state, drift_checks)
+                detail_text = "\n".join(detail_lines)
                 if commands:
+                    details = self._runtime_mismatch_detail_lines(
+                        state, drift_checks, historical=bool(network_unavailable_checks),
+                    )
+                    network_note = (
+                        "部分机器当前网络不可达，其下方镜像内容是上次确认记录；"
+                        "当前状态需要网络恢复后再检查。\n"
+                        if network_unavailable_checks else ""
+                    )
+                    detail_text = "\n".join(details)
                     return (
-                        f"{accepted_prefix}已确认实际运行镜像与批准镜像不一致，需要重新部署。\n"
+                        f"{accepted_prefix}最近的检查记录显示运行镜像与批准镜像不一致，需要重新部署。\n"
+                        f"{network_note}{detail_text}\n"
                         "请按当前验证过的机器 IP 直接执行重新审批命令：\n"
                         + "\n".join(f"`{command}`" for command in commands)
-                        + "\n`/request_deploy` 是可选申请步骤。"
+                        + "\n`/request_deploy` 由 PR 作者选择执行，是可选申请步骤。"
+                        + "\n可执行 `/deploy_status` 查询进度。"
                     )
                 return (
-                    f"{accepted_prefix}已确认实际运行镜像与批准镜像不一致，需要重新部署，"
-                    "但当前没有可用的重新审批地址。请等待机器恢复或 PR Summary 更新后再操作。"
+                    f"{accepted_prefix}最近的检查记录显示运行镜像与批准镜像不一致，需要重新部署，"
+                    "但当前没有通过实时验证的重新审批地址。\n"
+                    f"{detail_text}\n请执行 `/deploy_status` 查询机器状态；"
+                    "确认到新的可用地址后再审批。"
                 )
 
             if commands:
@@ -15603,10 +16478,11 @@ class DeployController:
                     f"{accepted_prefix}历史部署的设备身份无法确认，需要先按当前授权并验证的地址重新确认。\n"
                     "可执行的重新确认命令：\n"
                     + "\n".join(f"`{command}`" for command in commands)
+                    + "\n可执行 `/deploy_status` 查询进度。"
                 )
             return (
                 f"{accepted_prefix}历史部署的设备身份无法确认，需要重新确认；"
-                "当前没有通过授权和设备验证的可用地址。请等待 PR Summary 更新后再操作。"
+                "当前没有通过授权和设备验证的可用地址。请执行 `/deploy_status` 查询状态。"
             )
 
         try:
@@ -15706,6 +16582,7 @@ class DeployController:
             if lifecycle_status == "reviewing":
                 return (
                     "审核和镜像构建正在进行，请等待完成；暂时不要部署。"
+                    "可执行 `/deploy_status` 查询进度。"
                 )
 
             if lifecycle_status in {"deploy-ready", "deploy-requested"}:
@@ -15715,16 +16592,15 @@ class DeployController:
                         or not isinstance(components, list) or not components):
                     return status_sync_conflict if status_conflict else (
                         "当前提交的审核和镜像构建证据暂时无法确认。"
-                        "请等待 PR Summary 更新后再使用部署审批命令。"
+                        "请执行 `/deploy_status` 查询状态，确认审核和构建后再审批。"
                     )
-                if (not cache_only
-                        and not await self._fresh_review_evidence_matches_state(
+                if (not await self._fresh_review_evidence_matches_state(
                             repo, pr_number, head, review_evidence,
                             expected_components=components,
                         )):
                     return status_sync_conflict if status_conflict else (
                         "当前提交的审核或镜像构建证据还在确认。"
-                        "请等待 PR Summary 更新后再使用部署审批命令。"
+                        "请执行 `/deploy_status` 查询状态，确认审核和构建后再审批。"
                     )
 
                 deployed_ids = _component_id_set(state.get("deployments", []))
@@ -15762,27 +16638,43 @@ class DeployController:
                 verified_guidance_groups = self._cached_machine_adaptation(
                     machine_cache_key,
                 )
+                reused_projection_cache = False
                 if verified_guidance_groups is None:
-                    if cache_only:
-                        return (
-                            "部署阶段的机器验证缓存暂不可用；为避免提供未验证或过期地址，"
-                            "请查看 PR Summary 中最新机器状态和可执行审批命令。"
+                    # The serial projection refresh writes this exact
+                    # PR/HEAD/round/component/policy-version snapshot. Reuse
+                    # it without copying it into a newer-TTL cache entry.
+                    if not (lifecycle_status == "deploy-requested"
+                            and state.get("runtime_redeploy")):
+                        projected = self._cached_machine_projection_for_state(
+                            repo, pr_number, state, machine_projection_version,
+                            cache_validation_keys=cache_validation_keys,
                         )
-                    groups_to_verify = self._exclude_unconfirmed_history_endpoints(
-                        groups_to_verify, state, repo,
-                    )
-                    verified_guidance_groups = await self._machine_groups_verify_endpoints(
-                        groups_to_verify, repo, cache_components,
-                    )
-                    try:
-                        if self._machine_projection_version(repo) != machine_projection_version:
+                        if projected is not None:
+                            verified_guidance_groups = projected
+                            machine_cache_key = cache_validation_keys[-1]
+                            cache_status = str(machine_cache_key[4])
+                            cache_components = list(components)
+                            reused_projection_cache = True
+                    if not reused_projection_cache:
+                        groups_to_verify = self._exclude_unconfirmed_history_endpoints(
+                            groups_to_verify, state, repo,
+                        )
+                        verified_guidance_groups = (
+                            await self._machine_groups_verify_endpoints_for_guidance(
+                                groups_to_verify, repo, cache_components,
+                                current_machine_probe_deadline(),
+                            )
+                        )
+                        try:
+                            if self._machine_projection_version(repo) != machine_projection_version:
+                                return status_unavailable
+                        except Exception:
                             return status_unavailable
-                    except Exception:
-                        return status_unavailable
-                    self._remember_machine_adaptation(
-                        machine_cache_key, verified_guidance_groups,
-                    )
-                elif cache_only:
+                        self._remember_machine_adaptation(
+                            machine_cache_key, verified_guidance_groups,
+                        )
+                if (not reused_projection_cache
+                        and machine_cache_key not in cache_validation_keys):
                     cache_validation_keys.append(machine_cache_key)
                 groups = self._verified_groups_for_components(
                     verified_guidance_groups, remaining,
@@ -15798,21 +16690,38 @@ class DeployController:
                 if not command_lines:
                     if status_conflict:
                         return status_sync_conflict
-                    blockers = self._machine_blocking_summary(groups)
-                    if blockers:
-                        guidance = "\n".join(blockers)
-                        confirmation = await confirm_machine_guidance()
-                        return confirmation or guidance
                     try:
                         repo_status = self.policy.repo_policy_status(repo)
                     except Exception:
                         repo_status = None
-                    if isinstance(repo_status, dict) and repo_status.get("authorized") is not True:
-                        guidance = "当前仓库的机器授权不可用，暂时不能生成审批命令。"
-                    elif isinstance(repo_status, dict) and repo_status.get("machines_configured") is not True:
-                        guidance = "当前仓库没有可用的授权机器配置，暂时不能生成审批命令。"
+                    if not groups:
+                        if (isinstance(repo_status, dict)
+                                and repo_status.get("authorized") is not True):
+                            lines = ["当前仓库机器授权不可用，暂时不能审批。"]
+                        elif (isinstance(repo_status, dict)
+                              and repo_status.get("machines_configured") is not True):
+                            lines = ["当前仓库没有可用的授权机器配置，暂时不能审批。"]
+                        else:
+                            lines = ["当前仓库没有可验证的授权机器，暂时不能审批。"]
                     else:
-                        guidance = "当前仓库没有绑定并验证通过的可用机器，暂时不能生成审批命令。"
+                        lines = []
+                    if self._confirmed_runtime_drift(state):
+                        lines.extend(self._runtime_mismatch_detail_lines(state))
+                    lines.extend(self._machine_blocking_summary(
+                        groups, remaining, pr=latest_pr,
+                    ))
+                    if (lifecycle_status == "deploy-ready"
+                            and isinstance(repo_status, dict)
+                            and repo_status.get("authorized") is True
+                            and repo_status.get("machines_configured") is True):
+                        lines.append(
+                            "审核和仓库授权有效时，PR 作者可选执行 `/request_deploy`；"
+                            "它不是部署审批的前置条件。"
+                        )
+                    if lifecycle_status == "deploy-requested":
+                        lines.append("部署申请已经提交，不需要重复申请。")
+                    lines.append("请执行 `/deploy_status` 查询机器状态和后续进度。")
+                    guidance = "\n".join(lines)
                     confirmation = await confirm_machine_guidance()
                     return confirmation or guidance
 
@@ -15832,23 +16741,32 @@ class DeployController:
                         group for group in groups
                         if self._has_verified_endpoint_covering(group, remaining_ids)
                     ]
+                    full_aliases = {
+                        str(group.get("alias", "") or "") for group in full_groups
+                        if isinstance(group.get("alias"), str)
+                        and group.get("alias")
+                    }
                     lines = ["请按目标机器执行对应审批命令：", *command_lines]
-                    if len(full_groups) == 1:
+                    if len(full_aliases) == 1:
                         lines.append(
                             f"只有一台机器完整适配所有组件，也可以直接执行 {tick}/approve_deploy{tick}。"
                         )
-                    elif len(full_groups) > 1:
+                    elif len(full_aliases) > 1:
                         lines.append("有多台机器完整适配，请明确选择机器。")
                     elif remaining_ids:
                         lines.append("没有单台机器覆盖全部组件，请分批审批。")
                     lines.append(
-                        f"{tick}/request_deploy{tick} 仍然可选，不是部署审批的前提。"
+                        f"{tick}/request_deploy{tick} 由 PR 作者选择执行，是可选步骤，不是部署审批的前提。"
                     )
+                    lines.append(f"可执行 {tick}/deploy_status{tick} 查询当前进度。")
                     machine_guidance = "\n".join(lines)
                 else:
+                    drift_details = self._runtime_mismatch_detail_lines(state)
                     machine_guidance = (
-                        "以下机器尚未完成审批，请对应负责人执行：\n"
+                        ("\n".join(drift_details) + "\n" if drift_details else "")
+                        + "以下机器尚未完成审批；请机器负责人按实际 IP 执行对应命令：\n"
                         + "\n".join(command_lines)
+                        + f"\n部署申请已经提交，不要重复申请。可执行 {tick}/deploy_status{tick} 查询进度。"
                     )
 
                 confirmation = await confirm_machine_guidance()
@@ -15856,7 +16774,8 @@ class DeployController:
 
             if lifecycle_status == "deploying":
                 return (
-                    "部署正在进行，请等待结果，不要重复提交审批或部署。"
+                    "部署正在进行，请等待完成，不要重复提交审批或部署。"
+                    "可执行 `/deploy_status` 查询进度。"
                 )
 
             if lifecycle_status == "testing":
@@ -15872,6 +16791,18 @@ class DeployController:
                     check for check in self._confirmed_runtime_drift(state)
                     if check.get("component_id") in required_ids
                 ]
+                unconfirmed_bindings = {
+                    (str(check.get("machine", "") or ""),
+                     str(check.get("component_id", "") or ""))
+                    for check in self._runtime_identity_unconfirmed(state)
+                    if isinstance(check, dict)
+                }
+                mismatch_checks = [
+                    check for check in mismatch_checks
+                    if (str(check.get("machine", "") or ""),
+                        str(check.get("component_id", "") or ""))
+                    not in unconfirmed_bindings
+                ]
                 if (not required_ids or not required_ids.issubset(deployed_ids)
                         or (bool(state.get("runtime_redeploy")) and not mismatch_checks)
                         or state.get("test_result") in {"pass", "fail"}):
@@ -15882,6 +16813,7 @@ class DeployController:
                     )
                     return status_sync_conflict
                 if mismatch_checks:
+                    previous_cache_key_count = len(cache_validation_keys)
                     try:
                         machine_projection_version = self._machine_projection_version(repo)
                         drift_commands = list(dict.fromkeys(
@@ -15889,55 +16821,81 @@ class DeployController:
                                 state, repo, pr_number=pr_number,
                                 allow_live_probe=not cache_only,
                                 cache_validation_keys=cache_validation_keys,
+                                machine_probe_deadline=current_machine_probe_deadline(),
                             ),
                         ))
                     except Exception:
                         machine_projection_version = ""
                         drift_commands = []
-                    component_map = {
-                        component.get("component_id"): component
-                        for component in components
-                        if isinstance(component, dict)
-                    }
-                    mismatch_details = []
-                    for check in mismatch_checks:
-                        component_id = str(check.get("component_id", "") or "")
-                        component = component_map.get(component_id, {})
-                        component_label = str(
-                            component.get("target") or component.get("driver_path")
-                            or component_id or "组件",
+                    checked_groups = [
+                        groups for key in cache_validation_keys[previous_cache_key_count:]
+                        if (groups := self._cached_machine_adaptation(key)) is not None
+                    ]
+                    network_unavailable = self._runtime_network_unavailable_bindings(
+                        [group for groups in checked_groups for group in groups],
+                    )
+                    network_unavailable_checks = [
+                        check for check in mismatch_checks
+                        if (str(check.get("machine", "") or ""),
+                            str(check.get("component_id", "") or ""))
+                        in network_unavailable
+                    ]
+                    mismatch_checks = [
+                        check for check in mismatch_checks
+                        if (str(check.get("machine", "") or ""),
+                            str(check.get("component_id", "") or ""))
+                        not in network_unavailable
+                    ]
+                    if not mismatch_checks and network_unavailable_checks:
+                        confirmation = await confirm_machine_guidance()
+                        historical_details = self._runtime_mismatch_detail_lines(
+                            state, network_unavailable_checks, historical=True,
                         )
-                        machine_alias = str(check.get("machine", "") or "机器")
-                        machine_ip = str(check.get("ip", "") or "当前地址未确认")
-                        target_image = str(check.get("target_image", "") or "未取得")
-                        observed_image = str(check.get("observed_image", "") or "未读取")
-                        mismatch_details.append(
-                            f"- `{comments_mod._escape(machine_alias)}`（"
-                            f"{comments_mod._escape(machine_ip)}），"
-                            f"{comments_mod._escape(component_label)}：批准镜像 "
-                            f"`{comments_mod._escape(target_image)}`；实际运行镜像 "
-                            f"`{comments_mod._escape(observed_image)}`。"
+                        return confirmation or (
+                            "上次检查曾确认运行镜像与批准镜像不同：\n"
+                            + "\n".join(historical_details)
+                            + "\n当前设备网络暂时不可达，无法读取现在的运行镜像；"
+                            "这次没有重新确认镜像差异。"
+                            "请执行 `/deploy_status` 查询机器状态，网络恢复后会重新检查。"
                         )
+                    mismatch_details = self._runtime_mismatch_detail_lines(
+                        state, mismatch_checks,
+                        historical=bool(network_unavailable_checks),
+                    )
+                    if network_unavailable_checks:
+                        mismatch_details.extend(self._runtime_mismatch_detail_lines(
+                            state, network_unavailable_checks, historical=True,
+                        ))
                     detail_text = "\n".join(dict.fromkeys(mismatch_details))
                     if drift_commands:
                         guidance = (
-                            "已确认实际运行镜像与本轮批准镜像不一致，需要重新部署。\n"
-                            f"{detail_text}\n"
-                            "可以直接按当前验证过的机器 IP 执行重新审批命令：\n"
+                            "最近的检查记录显示运行镜像与本轮批准镜像不一致，需要重新部署。\n"
+                            + f"{detail_text}\n"
+                            + ("部分机器当前网络不可达，无法确认其现在的运行镜像。\n"
+                               if network_unavailable_checks else "")
+                            + "可以直接按当前验证过的机器 IP 执行重新审批命令：\n"
                             + "\n".join(
                                 f"{tick}{command}{tick}" for command in drift_commands
                             )
-                            + f"\n{tick}/request_deploy{tick} 是可选申请步骤。"
+                            + f"\n{tick}/request_deploy{tick} 由 PR 作者选择执行，是可选申请步骤。"
+                            + f"\n可执行 {tick}/deploy_status{tick} 查询进度。"
                         )
                     else:
                         guidance = (
-                            "已确认实际运行镜像与本轮批准镜像不一致，但当前没有通过仓库授权、"
+                            "最近的检查记录显示运行镜像与本轮批准镜像不一致，但当前没有通过仓库授权、"
                             "设备身份和 Agent Core 验证的可用机器 IP，暂时不能生成重新审批命令。\n"
                             f"{detail_text}\n"
-                            "请等待机器恢复或 PR Summary 更新后再操作。"
+                            "请执行 `/deploy_status` 查询机器状态；确认到新的可用地址后再审批。"
                         )
                     confirmation = await confirm_machine_guidance()
                     return confirmation or guidance
+                identity_checks = self._runtime_identity_unconfirmed(state)
+                if identity_checks:
+                    confirmation = await confirm_machine_guidance()
+                    return confirmation or (
+                        "历史设备身份需要重新确认；目前没有确认镜像不一致。"
+                        "请执行 `/deploy_status` 查询最新机器状态，确认前暂不申请验收。"
+                    )
                 upload_url = ""
                 command = state.get("command", {})
                 approval_comment_id = (
@@ -15950,20 +16908,29 @@ class DeployController:
                         round_id=round_id_for_state(state),
                         approval_comment_id=approval_comment_id,
                     )
+                if not upload_url:
+                    try:
+                        upload_url = comments_mod._configured_upload_page_url(
+                            repo, pr_number,
+                        )
+                    except Exception:
+                        upload_url = ""
                 upload_text = (
-                    f"本轮稳定上传入口：{upload_url}。测试附件上传完全可选，不影响验收。"
+                    f"本轮固定 PR 上传入口：{upload_url}。视频和图片完全可选，不影响验收。"
                     if upload_url else
-                    "测试附件上传完全可选，不影响验收；请使用本轮 PR Summary 显示的固定上传入口。"
+                    "视频和图片完全可选，不影响验收；当前公共上传入口尚未配置。"
                 )
                 if self._acceptance_request_is_pending(state):
                     guidance = (
                         f"{upload_text}验收申请已经提交，请等待验收结果。"
+                        "可执行 `/deploy_status` 查询进度。"
                     )
                     confirmation = await confirm_machine_guidance()
                     return confirmation or guidance
                 guidance = (
-                    f"可以开始测试。{upload_text}测试完成后执行 "
+                    f"可以开始测试。{upload_text}测试完成后由机器负责人执行 "
                     f"{tick}/request_acceptance{tick} 申请验收。"
+                    f"可执行 {tick}/deploy_status{tick} 查询进度。"
                 )
                 confirmation = await confirm_machine_guidance()
                 return confirmation or guidance
@@ -15990,17 +16957,22 @@ class DeployController:
                     )
                 except Exception:
                     reviewers = []
-                reviewer_text = (
-                    "有权限验收的 GitHub 账号："
-                    + "、".join(reviewers) + "。"
-                    if reviewers else
-                    "当前仓库还没有可用的验收账号，请联系仓库维护者配置。"
-                )
-                guidance = (
-                    f"{reviewer_text}验收通过后执行 "
-                    f"{tick}/record_test result=pass{tick}；验收未通过后执行 "
-                    f"{tick}/record_test result=fail{tick}。"
-                )
+                if reviewers:
+                    reviewer_text = (
+                        "有权限验收的 GitHub 账号："
+                        + "、".join(reviewers) + "。"
+                    )
+                    guidance = (
+                        f"{reviewer_text}验收通过（pass）执行 "
+                        f"{tick}/record_test result=pass{tick}；验收未通过（fail）执行 "
+                        f"{tick}/record_test result=fail{tick}。"
+                        f"可执行 {tick}/deploy_status{tick} 查询进度。"
+                    )
+                else:
+                    guidance = (
+                        "当前仓库还没有可用的授权验收账号，请联系仓库维护者配置。"
+                        f"可执行 {tick}/deploy_status{tick} 查询进度。"
+                    )
                 confirmation = await confirm_machine_guidance()
                 if confirmation:
                     return confirmation
@@ -16023,13 +16995,21 @@ class DeployController:
                     )
                     return status_sync_conflict
                 runtime_guidance = await confirmed_runtime_exception_guidance(
-                    accepted=True,
+                    accepted=True, include_identity=False,
                 )
                 if runtime_guidance:
                     confirmation = await confirm_machine_guidance()
                     return confirmation or runtime_guidance
+                if self._runtime_identity_unconfirmed(state):
+                    confirmation = await confirm_machine_guidance()
+                    return confirmation or (
+                        "验收已经通过；历史设备身份需要重新确认，但这不代表镜像不一致。"
+                        "无需重复执行部署或验收；请执行 `/deploy_status` 查询当前状态。"
+                    )
                 confirmation = await confirm_machine_guidance()
-                return confirmation or "验收已经通过，可以按照仓库流程合并 PR。"
+                return confirmation or (
+                    "验收已经通过，无需重复执行部署或验收，可以按照仓库流程合并 PR。"
+                )
 
             if lifecycle_status == "failed":
                 failure_detail = ""
@@ -16086,7 +17066,8 @@ class DeployController:
                     )
                     guidance = (
                         f"{reason_text}请按失败信息修复问题并更新 PR；"
-                        "新提交需要重新审核和构建，之后按新的 PR Summary 重新部署和测试。"
+                        "新提交后由 PR 作者执行 `/request_bot_review`，等待新一轮审核和构建，"
+                        "再按新的状态部署和测试。"
                     )
                     confirmation = await confirm_machine_guidance()
                     return confirmation or guidance
@@ -16098,6 +17079,7 @@ class DeployController:
                             state, repo, pr_number=pr_number,
                             allow_live_probe=not cache_only,
                             cache_validation_keys=cache_validation_keys,
+                            machine_probe_deadline=current_machine_probe_deadline(),
                         ),
                     ))
                 except Exception:
@@ -16120,14 +17102,26 @@ class DeployController:
                         )
                         cached_retry_groups = self._cached_machine_adaptation(retry_key)
                         retry_groups = cached_retry_groups or []
-                        if cached_retry_groups is not None and cache_only:
-                            cache_validation_keys.append(retry_key)
+                        reused_projection_cache = False
+                        if cached_retry_groups is not None:
+                            verified_guidance_groups = cached_retry_groups
+                            machine_cache_key = retry_key
+                            cache_status = "failed-retry"
+                            cache_components = list(retry_components)
                         if cached_retry_groups is None:
                             projection_groups = self._cached_machine_projection_for_state(
                                 repo, pr_number, state, retry_projection,
                                 cache_validation_keys=cache_validation_keys,
                             )
                             if projection_groups is not None:
+                                reused_projection_cache = True
+                                verified_guidance_groups = projection_groups
+                                machine_cache_key = cache_validation_keys[-1]
+                                cache_status = str(machine_cache_key[4])
+                                cache_components = [
+                                    item for item in state.get("components", [])
+                                    if isinstance(item, dict)
+                                ]
                                 retry_groups = self._verified_groups_for_components(
                                     projection_groups, retry_components,
                                 )
@@ -16139,17 +17133,24 @@ class DeployController:
                                         retry_components, repo,
                                     ), state, repo,
                                 )
-                                retry_groups = await self._machine_groups_verify_endpoints(
+                                retry_groups = await self._machine_groups_verify_endpoints_for_guidance(
                                     candidates, repo, retry_components,
+                                    current_machine_probe_deadline(),
                                 )
                                 if self._machine_projection_version(repo) != retry_projection:
                                     return status_unavailable
                             if not cache_only:
-                                self._remember_machine_adaptation(retry_key, retry_groups)
-                        machine_cache_key = retry_key
-                        cache_status = "failed-retry"
-                        cache_components = list(retry_components)
-                        verified_guidance_groups = retry_groups
+                                if not reused_projection_cache:
+                                    self._remember_machine_adaptation(retry_key, retry_groups)
+                                    verified_guidance_groups = retry_groups
+                                    machine_cache_key = retry_key
+                                    cache_status = "failed-retry"
+                                    cache_components = list(retry_components)
+                        if (not reused_projection_cache
+                                and retry_key not in cache_validation_keys):
+                            cache_validation_keys.append(retry_key)
+                        if cached_retry_groups is not None and retry_key not in cache_validation_keys:
+                            cache_validation_keys.append(retry_key)
                         retry_lines = await self._machine_notice_lines(
                             retry_groups, repo, mention_owners=False,
                             test_only=self._is_test_only_pr(latest_pr),
@@ -16173,17 +17174,29 @@ class DeployController:
                 if combined_commands:
                     if status_conflict and not failure_detail:
                         return status_sync_conflict
+                    mismatch_details = self._runtime_mismatch_detail_lines(state)
+                    mismatch_text = (
+                        "\n" + "\n".join(mismatch_details)
+                        if mismatch_details else ""
+                    )
                     machine_guidance = (
                         f"{reason_text}请先按失败信息修复并确认机器可以正常读取，"
+                        + mismatch_text
+                        + "\n"
                         "然后由对应机器负责人执行以下重新部署审批命令：\n"
                         + "\n".join(f"- {tick}{command}{tick}" for command in combined_commands)
-                        + f"\n{tick}/request_deploy{tick} 是可选步骤。"
+                        + f"\n{tick}/request_deploy{tick} 由 PR 作者选择执行，是可选步骤。"
+                        + f"\n可执行 {tick}/deploy_status{tick} 查询进度。"
                     )
                     confirmation = await confirm_machine_guidance()
                     return confirmation or machine_guidance
                 if status_conflict and not failure_detail:
                     return status_sync_conflict
-                retry_blockers = "\n".join(self._machine_blocking_summary(retry_groups))
+                retry_blockers = "\n".join(
+                    self._machine_blocking_summary(
+                        retry_groups, retry_components, pr=latest_pr,
+                    )
+                ) if retry_groups else ""
                 if not retry_blockers:
                     try:
                         all_components = [item for item in state.get("components", [])
@@ -16201,12 +17214,13 @@ class DeployController:
                         )
                         projected_groups = self._cached_machine_adaptation(projection_key)
                         if projected_groups is not None:
-                            if cache_only:
+                            if projection_key not in cache_validation_keys:
                                 cache_validation_keys.append(projection_key)
                             retry_blockers = "\n".join(self._machine_blocking_summary(
                                 self._verified_groups_for_components(
                                     projected_groups, all_components,
                                 ),
+                                all_components, pr=latest_pr,
                             ))
                     except Exception:
                         retry_blockers = ""
@@ -16227,7 +17241,7 @@ class DeployController:
                         )
                 guidance = (
                     f"{reason_text}请先按失败信息修复并确认机器可以正常读取，"
-                    + retry_blockers
+                    + retry_blockers + "\n请执行 `/deploy_status` 查询最新状态。"
                 )
                 confirmation = await confirm_machine_guidance()
                 return confirmation or guidance
@@ -16880,6 +17894,7 @@ class DeployController:
         self, state: dict, repo: str | None = None, *, pr_number: int = 0,
         allow_live_probe: bool = True,
         cache_validation_keys: list[tuple] | None = None,
+        machine_probe_deadline: float | None = None,
     ) -> list[str]:
         if not isinstance(repo, str) or not repo:
             return []
@@ -16935,6 +17950,7 @@ class DeployController:
                 repo, pr_number, state, projection_version,
                 cache_validation_keys=cache_validation_keys,
             )
+            reused_projection = projection_groups is not None
             if projection_groups is not None:
                 verified_groups = []
                 for alias, component_ids in sorted(ids_by_alias.items()):
@@ -16970,18 +17986,22 @@ class DeployController:
                 candidates = self._exclude_unconfirmed_history_endpoints(
                     candidates, state, repo,
                 )
-                verified_groups = await self._machine_groups_verify_endpoints(
-                    candidates, repo, components,
+                verified_groups = await self._machine_groups_verify_endpoints_for_guidance(
+                    candidates, repo, components, machine_probe_deadline,
                 )
             try:
                 if self._machine_projection_version(repo) != projection_version:
                     return []
             except Exception:
                 return []
-            if allow_live_probe:
+            if allow_live_probe and not reused_projection:
                 self._remember_machine_adaptation(cache_key, verified_groups)
+            if (allow_live_probe and not reused_projection
+                    and cache_validation_keys is not None
+                    and cache_key not in cache_validation_keys):
+                cache_validation_keys.append(cache_key)
         else:
-            if cache_validation_keys is not None:
+            if cache_validation_keys is not None and cache_key not in cache_validation_keys:
                 cache_validation_keys.append(cache_key)
             try:
                 if self._machine_projection_version(repo) != projection_version:
@@ -19312,7 +20332,9 @@ class DeployController:
                         "部署已经部分完成，剩余组件需要其他机器审批。",
                         *(
                             lines if lines else
-                            self._machine_blocking_summary(remaining_groups)
+                            self._machine_blocking_summary(
+                                remaining_groups, remaining_components, pr=pr_data,
+                            )
                         ),
                     ]),
                 )
