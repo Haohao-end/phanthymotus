@@ -14620,6 +14620,13 @@ class DeployController:
         parse_error = ""
         syntax_error = False
         guidance_cache_keys: list[tuple] = []
+        lifecycle_reply_context: dict = {
+            "_initial_snapshot": {
+                "pr": copy.deepcopy(pr),
+                "state": copy.deepcopy(state),
+                "labels": copy.deepcopy(labels_before_guidance),
+            },
+        }
         source_comment_identity: tuple[str, str, str] | None = None
         safe_guidance_used = False
         if error or rejected_reply:
@@ -14667,6 +14674,7 @@ class DeployController:
                 guidance = await self._lifecycle_next_action_guidance(
                     repo, pr_number, detail=False, cache_only=False,
                     cache_validation_keys=guidance_cache_keys,
+                    reply_context=lifecycle_reply_context,
                 )
             finally:
                 logger.info(
@@ -14689,6 +14697,7 @@ class DeployController:
             try:
                 guidance = await self._lifecycle_next_action_guidance(
                     repo, pr_number, cache_validation_keys=guidance_cache_keys,
+                    reply_context=lifecycle_reply_context,
                 )
             finally:
                 logger.info(
@@ -14794,25 +14803,54 @@ class DeployController:
             and len(status_labels_after_guidance) == 1
             and not reply_round_changed else ""
         )
+        lifecycle_review_evidence = (
+            state_before_guidance.get("review_evidence")
+            if isinstance(state_before_guidance, dict) else None
+        )
+        lifecycle_components = (
+            state_before_guidance.get("components")
+            if isinstance(state_before_guidance, dict) else None
+        )
+        lifecycle_review_validation = lifecycle_reply_context.get("review_validation")
         guidance_review_evidence_valid = bool(
             guidance_status in {"deploy-ready", "deploy-requested"}
-            and isinstance(state_before_guidance, dict)
-            and state_before_guidance.get("head_sha") == head
-            and isinstance(state_before_guidance.get("review_evidence"), dict)
+            and isinstance(lifecycle_review_validation, dict)
+            and lifecycle_review_validation.get("validated") is True
+            and lifecycle_review_validation.get("repo") == repo
+            and lifecycle_review_validation.get("pr_number") == pr_number
+            and lifecycle_review_validation.get("head_sha") == head
+            and isinstance(lifecycle_review_evidence, dict)
+            and isinstance(lifecycle_components, list)
+            and lifecycle_review_validation.get("review_evidence_identity")
+            == self._review_evidence_identity(lifecycle_review_evidence)
+            and lifecycle_review_validation.get("component_snapshot")
+            == self._canonical_component_snapshot(lifecycle_components)
+            and lifecycle_reply_context.get("review_context_valid") is True
+            and lifecycle_reply_context.get("head_sha") == head
+            and lifecycle_reply_context.get("round_id") == round_id
+            and lifecycle_reply_context.get("status") == guidance_status
+            and lifecycle_reply_context.get("review_evidence_identity")
+            == self._review_evidence_identity(lifecycle_review_evidence)
+            and lifecycle_reply_context.get("component_snapshot")
+            == self._canonical_component_snapshot(lifecycle_components)
         )
         # Bind any machine-derived guidance to its current projection/cache,
         # including a concrete unavailable-machine diagnosis.
         machine_guidance_sensitive = bool(
             has_machine_approval_guidance or guidance_cache_keys
         )
-        if machine_guidance_sensitive and (
+        machine_guidance_projection_bound = machine_guidance_sensitive
+        machine_guidance_cache_expired = bool(machine_guidance_sensitive and (
                 (machine_guidance_sensitive and not guidance_cache_keys)
                 or any(self._cached_machine_adaptation(key) is None
-                       for key in (guidance_cache_keys or []))):
+                       for key in (guidance_cache_keys or []))))
+        if machine_guidance_cache_expired:
             message = await self._safe_machine_guidance_reply(
                 message, labels_after_guidance, state_before_guidance,
                 repo=repo, pr_number=pr_number, pr=pr,
                 review_evidence_valid=guidance_review_evidence_valid,
+                machine_snapshot_historical=True,
+                machine_groups=lifecycle_reply_context.get("verified_machine_groups"),
                 result=effective_result,
             )
             safe_guidance_used = True
@@ -14820,7 +14858,7 @@ class DeployController:
             has_machine_approval_guidance = False
             machine_guidance_sensitive = False
             guidance_cache_keys.clear()
-        if (machine_guidance_sensitive
+        if (machine_guidance_projection_bound
                 and (not projection_before_guidance
                      or projection_before_guidance != projection_after_guidance)):
             message = await self._safe_machine_guidance_reply(
@@ -14853,32 +14891,11 @@ class DeployController:
                 has_machine_approval_guidance = False
                 machine_guidance_sensitive = False
                 guidance_cache_keys.clear()
-        if (machine_guidance_sensitive
-                and (not projection_before_guidance
-                     or projection_before_guidance != projection_after_guidance)):
-            message = await self._safe_machine_guidance_reply(
-                message, labels_after_guidance, state_before_guidance,
-                repo=repo, pr_number=pr_number, pr=pr,
-                review_evidence_valid=guidance_review_evidence_valid,
-                result=effective_result,
-            )
-            safe_guidance_used = True
-            visible_guidance_commands = self._visible_command_lines(message)
-            has_machine_approval_guidance = False
-            machine_guidance_sensitive = False
-            if guidance_cache_keys is not None:
-                guidance_cache_keys.clear()
         review_evidence_for_final = None
-        if (guidance_status in {"deploy-ready", "deploy-requested"}
-                and (machine_guidance_sensitive or rejected_reply)):
-            has_current_review_snapshot = (
-                isinstance(state_before_guidance, dict)
-                and state_before_guidance.get("head_sha") == head
-                and isinstance(state_before_guidance.get("review_evidence"), dict)
-            )
-            if has_current_review_snapshot:
-                review_evidence_for_final = state_before_guidance["review_evidence"]
-            else:
+        if guidance_status in {"deploy-ready", "deploy-requested"}:
+            if guidance_review_evidence_valid:
+                review_evidence_for_final = lifecycle_review_evidence
+            elif machine_guidance_sensitive or rejected_reply:
                 message = await self._safe_machine_guidance_reply(
                     message, labels_after_guidance, state_before_guidance,
                     repo=repo, pr_number=pr_number, pr=pr,
@@ -14917,14 +14934,28 @@ class DeployController:
                     expected_status_labels=status_labels_after_guidance,
                     expected_machine_projection_version=(
                         projection_after_guidance
-                        if machine_guidance_sensitive or safe_guidance_used else ""
+                        if (machine_guidance_sensitive or safe_guidance_used
+                            or guidance_status in {"deploy-ready", "deploy-requested"})
+                        else ""
                     ),
                     expected_parse_error=parse_error if rejected_reply else None,
                     expected_machine_adaptation_cache_keys=(
                         guidance_cache_keys
                         if machine_guidance_sensitive else None
                     ),
+                    expected_machine_probe_deadline=lifecycle_reply_context.get(
+                        "machine_probe_deadline"
+                    ),
                     expected_review_evidence=review_evidence_for_final,
+                    expected_review_validation_context=(
+                        lifecycle_review_validation
+                    ),
+                    expected_machine_groups=(
+                        lifecycle_reply_context.get("verified_machine_groups")
+                    ),
+                    expected_machine_cache_key=(
+                        lifecycle_reply_context.get("machine_cache_key")
+                    ),
                     expected_source_comment_identity=(
                         source_comment_identity
                         if source_comment_identity is not None else None
@@ -14957,6 +14988,31 @@ class DeployController:
         )
         return delivered is True
 
+    @staticmethod
+    def _reply_business_state_signature(state: dict | None) -> str | None:
+        """Compare reply-relevant lifecycle data while ignoring cursor and check clocks."""
+        if not isinstance(state, dict):
+            return None
+        check_clock_fields = {"checked_at", "last_checked_at"}
+
+        def normalize(value, *, root: bool = False):
+            if isinstance(value, dict):
+                return {
+                    key: normalize(item)
+                    for key, item in sorted(value.items())
+                    if key not in check_clock_fields
+                    and not (root and key == "last_processed_comment_id")
+                }
+            if isinstance(value, (list, tuple)):
+                return [normalize(item) for item in value]
+            if isinstance(value, set):
+                return sorted((normalize(item) for item in value), key=repr)
+            return value
+
+        return json.dumps(
+            normalize(state, root=True), sort_keys=True, separators=(",", ":"), default=str,
+        )
+
     async def _post_final_reply(
         self, repo: str, pr_number: int, comment_id: int, message: str,
         result: str, *, qa: dict | None = None, topic: str = "command-error",
@@ -14968,15 +15024,22 @@ class DeployController:
         expected_machine_projection_version: str = "",
         expected_parse_error: str | None = None,
         expected_machine_adaptation_cache_keys: list[tuple] | None = None,
+        expected_machine_probe_deadline: float | None = None,
         expected_review_evidence: dict | None = None,
+        expected_review_validation_context: dict | None = None,
+        expected_machine_groups: list[dict] | None = None,
+        expected_machine_cache_key: tuple | None = None,
         expected_source_comment_identity: tuple[str, str, str] | None = None,
     ) -> bool:
         """Post a final command reply bound to the source comment with the Codex C contract markers."""
         if (result not in {"accepted", "rejected", "uncertain"}
                 or not isinstance(comment_id, int) or comment_id <= 0):
             return False
+        expected_components_snapshot = (
+            self._canonical_component_snapshot(expected_state.get("components", []))
+            if isinstance(expected_state, dict) else None
+        )
         try:
-            pr = await self.proxy.get_pr(repo, pr_number)
             origin = await self.proxy.get_comment(repo, comment_id)
             comments = await self.proxy.get_issue_comments(repo, pr_number)
         except Exception as exc:
@@ -14986,8 +15049,7 @@ class DeployController:
         api_base = self.config.github_api_url.rstrip("/")
         expected_issue_url = f"{api_base}/repos/{repo}/issues/{pr_number}"
         expected_comment_url = f"{api_base}/repos/{repo}/issues/comments/{comment_id}"
-        if (not isinstance(pr, dict) or pr.get("number") != pr_number
-                or not isinstance(origin, dict) or origin.get("id") != comment_id
+        if (not isinstance(origin, dict) or origin.get("id") != comment_id
                 or origin.get("url") != expected_comment_url
                 or origin.get("issue_url") != expected_issue_url
                 or not isinstance(comments, list)):
@@ -15007,12 +15069,6 @@ class DeployController:
                 )
                 return False
         if result == "rejected":
-            try:
-                labels = await self.proxy.get_issue_labels(repo, pr_number)
-            except Exception as exc:
-                labels = None
-                logger.info("rejected command labels unavailable %s#%s reason=%s",
-                            repo, pr_number, type(exc).__name__)
             parsed, parse_error = self._parse_command_error(
                 origin.get("body", "") if isinstance(origin.get("body"), str) else "",
                 comment_id=comment_id,
@@ -15024,9 +15080,8 @@ class DeployController:
                     repo, pr_number, comment_id,
                 )
                 return False
-            qa = self._final_reply_qa(
-                pr, labels, topic, message, parse_error,
-            )
+        else:
+            parse_error = ""
         marker = "<!-- deploy-approval-reply-to-comment:" + str(comment_id) + " -->"
         result_marker = f"<!-- deploy-approval-result:{result} -->"
 
@@ -15066,6 +15121,10 @@ class DeployController:
             and final_state.get("head_sha") == final_head else
             make_round_id(final_head, comment_id)
         ) if isinstance(final_head, str) else ""
+        final_state_changed = (
+            self._reply_business_state_signature(final_state)
+            != self._reply_business_state_signature(expected_state)
+        )
         final_context_changed = (
             not isinstance(final_pr, dict)
             or final_pr.get("number") != pr_number
@@ -15073,16 +15132,21 @@ class DeployController:
             or final_pr.get("merged") != expected_pr_merged
             or final_pr.get("draft") != expected_pr_draft
             or final_head != expected_head
-            or final_state != expected_state
+            or final_state_changed
             or final_round_id != expected_round_id
             or final_status_labels != expected_status_labels
         )
+        final_guidance_needs_refresh = False
         if (not isinstance(final_pr, dict) or final_pr.get("state") != "open"
                 or final_pr.get("merged") or final_pr.get("draft")
                 or not isinstance(final_head, str)
                 or not re.fullmatch(r"[0-9a-f]{40}", final_head)):
             logger.info("final command reply PR is no longer actionable %s#%s", repo, pr_number)
             return False
+        if result == "rejected":
+            qa = self._final_reply_qa(
+                final_pr, final_labels, topic, message, parse_error,
+            )
         if final_context_changed:
             same_bound_round = (
                 final_head == expected_head
@@ -15101,16 +15165,7 @@ class DeployController:
                 "final command reply context changed; rebuilding safe guidance %s#%s result=%s",
                 repo, pr_number, result,
             )
-            safe_state = (
-                final_state if isinstance(final_state, dict)
-                and final_state.get("head_sha") == final_head else None
-            )
-            message = await self._safe_machine_guidance_reply(
-                message, final_labels, safe_state,
-                repo=repo, pr_number=pr_number, pr=final_pr,
-                review_evidence_valid=False, result=result,
-                allow_remote_upload_lookup=False,
-            )
+            final_guidance_needs_refresh = True
             expected_head = final_head
             expected_state = final_state
             expected_pr_state = final_pr.get("state")
@@ -15118,17 +15173,15 @@ class DeployController:
             expected_pr_draft = final_pr.get("draft")
             expected_round_id = final_round_id
             expected_status_labels = final_status_labels
-            expected_review_evidence = None
-            expected_machine_projection_version = ""
-            expected_machine_adaptation_cache_keys = None
-            review_context_confirmed = False
-            if result == "rejected":
-                qa = self._final_reply_qa(
-                    final_pr, final_labels, topic, message,
-                    expected_parse_error or "",
-                )
+        elif isinstance(final_state, dict):
+            # Cursor and check-clock updates do not invalidate the generated
+            # guidance or the review proof bound to this same business state.
+            expected_state = final_state
 
         def machine_guidance_failure() -> str:
+            if (expected_machine_adaptation_cache_keys is not None
+                    and not expected_machine_projection_version):
+                return "projection_unavailable"
             if expected_machine_projection_version:
                 try:
                     final_projection = self._machine_projection_version(repo)
@@ -15140,20 +15193,144 @@ class DeployController:
                         or final_policy_status.get("authorized") is not True
                         or final_policy_status.get("machines_configured") is not True):
                     return "projection_or_policy_changed"
-            if (expected_machine_adaptation_cache_keys is not None
-                    and any(self._cached_machine_adaptation(key) is None
-                            for key in expected_machine_adaptation_cache_keys)):
-                return "cache_expired"
+            cached_groups_by_key: dict[tuple, list[dict] | None] = {}
+            if expected_machine_adaptation_cache_keys is not None:
+                for key in expected_machine_adaptation_cache_keys:
+                    cached_groups = self._cached_machine_adaptation(key)
+                    cached_groups_by_key[key] = cached_groups
+                    if cached_groups is None:
+                        return "cache_expired"
+
+            visible_approval = any(
+                command.startswith("/approve_deploy")
+                for command in self._visible_command_lines(message)
+            )
+            status_labels = [
+                label for label in expected_status_labels or ()
+                if isinstance(label, str)
+                and label.casefold().startswith(STATUS_PREFIX.casefold())
+            ]
+            status = ""
+            if len(status_labels) == 1:
+                _, separator, status = status_labels[0].partition(":")
+                status = status.strip() if separator else ""
+            if visible_approval and status in {"deploy-ready", "deploy-requested"}:
+                if (not isinstance(expected_state, dict)
+                        or expected_state.get("head_sha") != expected_head
+                        or expected_state.get("status") != status
+                        or not isinstance(expected_machine_groups, list)
+                        or not isinstance(expected_machine_cache_key, tuple)):
+                    return "cache_snapshot_changed"
+                try:
+                    expected_round_id = round_id_for_state(expected_state)
+                except (TypeError, ValueError):
+                    return "cache_snapshot_changed"
+                actual_cache_key = expected_machine_cache_key
+                components = expected_state.get("components")
+                if not isinstance(components, list):
+                    return "cache_snapshot_changed"
+                if (isinstance(actual_cache_key, tuple)
+                        and len(actual_cache_key) == 8
+                        and isinstance(actual_cache_key[4], str)
+                        and actual_cache_key[4].startswith("machine-projection:")):
+                    key_components = list(components)
+                elif status == "deploy-ready":
+                    key_components = list(components)
+                else:
+                    deployed_ids = _component_id_set(
+                        expected_state.get("deployments", []),
+                    )
+                    key_components = [
+                        component for component in components
+                        if isinstance(component, dict)
+                        and component.get("component_id") not in deployed_ids
+                    ]
+                    if expected_state.get("runtime_redeploy"):
+                        pending_ids = self._runtime_redeploy_pending_ids(expected_state)
+                        key_components = [
+                            component for component in components
+                            if isinstance(component, dict)
+                            and component.get("component_id") in pending_ids
+                        ]
+                component_digest = hashlib.sha256(json.dumps(
+                    self._canonical_component_snapshot(key_components),
+                    sort_keys=True, separators=(",", ":"), default=str,
+                ).encode("utf-8")).hexdigest()
+                if (len(actual_cache_key) != 8
+                        or actual_cache_key[0] != repo.casefold()
+                        or actual_cache_key[1] != pr_number
+                        or actual_cache_key[2] != expected_head
+                        or actual_cache_key[3] != expected_round_id
+                        or (actual_cache_key[4] != status
+                            and not (isinstance(actual_cache_key[4], str)
+                                     and actual_cache_key[4].startswith(
+                                         "machine-projection:",
+                                     )))
+                        or actual_cache_key[5] != expected_machine_projection_version
+                        or actual_cache_key[6] != component_digest
+                        or actual_cache_key not in cached_groups_by_key):
+                    return "cache_snapshot_changed"
+                current_groups = cached_groups_by_key.get(actual_cache_key)
+                if (current_groups is None
+                        or current_groups != expected_machine_groups):
+                    return "cache_snapshot_changed"
             return ""
+
+        def rebind_authorized_machine_projection() -> None:
+            nonlocal expected_machine_projection_version
+            try:
+                projection = self._machine_projection_version(repo)
+                policy_status = self.policy.repo_policy_status(repo)
+            except Exception:
+                return
+            if (projection and isinstance(policy_status, dict)
+                    and policy_status.get("authorized") is True
+                    and policy_status.get("machines_configured") is True):
+                expected_machine_projection_version = projection
 
         review_context_confirmed = False
         if expected_review_evidence is not None:
             review_state = final_state if isinstance(final_state, dict) else {}
-            if (review_state.get("review_evidence") != expected_review_evidence
-                    or not await self._current_review_comment_snapshot_matches_state(
+            review_evidence_matches = (
+                review_state.get("review_evidence") == expected_review_evidence
+            )
+            current_components = review_state.get("components")
+            current_components_snapshot = (
+                self._canonical_component_snapshot(current_components)
+                if isinstance(current_components, list) else None
+            )
+            components_unchanged = (
+                expected_components_snapshot is not None
+                and current_components_snapshot == expected_components_snapshot
+            )
+            if not isinstance(expected_review_validation_context, dict):
+                expected_review_validation_context = {}
+            if components_unchanged:
+                review_snapshot_matches = (
+                    review_evidence_matches
+                    and await self._current_review_comment_snapshot_matches_state(
                         repo, pr_number, expected_head, review_state, final_pr,
                         comments=comments,
-                    )):
+                        validation_context=expected_review_validation_context,
+                    )
+                )
+            else:
+                refreshed_review_validation: dict = {}
+                review_snapshot_matches = bool(
+                    review_evidence_matches
+                    and isinstance(current_components, list)
+                    and await self._fresh_review_evidence_matches_state(
+                        repo, pr_number, expected_head,
+                        review_state.get("review_evidence", {}),
+                        expected_components=current_components,
+                        validation_context=refreshed_review_validation,
+                        pr_snapshot=final_pr,
+                        comments=comments,
+                    )
+                )
+                if review_snapshot_matches:
+                    expected_review_validation_context = refreshed_review_validation
+            if not review_snapshot_matches:
                 logger.info(
                     "final command reply review evidence changed; using safe guidance %s#%s comment_id=%s",
                     repo, pr_number, comment_id,
@@ -15167,6 +15344,7 @@ class DeployController:
                 expected_machine_projection_version = ""
                 expected_machine_adaptation_cache_keys = None
                 expected_review_evidence = None
+                expected_review_validation_context = None
                 review_context_confirmed = False
                 if result == "rejected":
                     qa = self._final_reply_qa(
@@ -15175,6 +15353,141 @@ class DeployController:
                     )
             else:
                 review_context_confirmed = True
+        if (not final_guidance_needs_refresh
+                and machine_guidance_failure() == "cache_snapshot_changed"):
+            final_guidance_needs_refresh = True
+        if final_guidance_needs_refresh:
+            machine_failure = machine_guidance_failure()
+            refreshed_cache_keys: list[tuple] = []
+            refreshed_reply_context: dict = {
+                "_initial_snapshot": {
+                    "pr": copy.deepcopy(final_pr),
+                    "state": copy.deepcopy(final_state),
+                    "labels": copy.deepcopy(final_labels),
+                },
+            }
+            if (review_context_confirmed and isinstance(final_state, dict)
+                    and isinstance(final_state.get("review_evidence"), dict)
+                    and isinstance(final_state.get("components"), list)):
+                refreshed_reply_context.update({
+                    "review_context_valid": True,
+                    "head_sha": expected_head,
+                    "round_id": expected_round_id,
+                    "status": final_state.get("status"),
+                    "review_evidence_identity": self._review_evidence_identity(
+                        final_state["review_evidence"],
+                    ),
+                    "component_snapshot": self._canonical_component_snapshot(
+                        final_state["components"],
+                    ),
+                    "review_validation": expected_review_validation_context,
+                })
+            try:
+                refreshed_guidance = await self._lifecycle_next_action_guidance(
+                    repo, pr_number, detail=False, cache_only=False,
+                    cache_validation_keys=refreshed_cache_keys,
+                    machine_probe_deadline=expected_machine_probe_deadline,
+                    reply_context=refreshed_reply_context,
+                )
+            except Exception as exc:
+                logger.info(
+                    "final command reply guidance refresh unavailable %s#%s reason=%s",
+                    repo, pr_number, type(exc).__name__,
+                )
+                refreshed_guidance = ""
+            if refreshed_guidance:
+                if result == "rejected":
+                    reply_blocks = message.split("\n\n")
+                    reason_text = (
+                        reply_blocks[1].partition("：")[2].strip()
+                        if len(reply_blocks) > 1 and reply_blocks[1].startswith("原因：")
+                        else self._GENERIC_ERROR_REASON
+                    )
+                    message = self._format_user_reply(
+                        self._failure_lead(reason_text), refreshed_guidance,
+                    )
+                    qa = self._final_reply_qa(
+                        final_pr, final_labels, topic, message,
+                        expected_parse_error or "",
+                    )
+                else:
+                    reply_blocks = message.split("\n\n")
+                    if len(reply_blocks) > 1:
+                        message = "\n\n".join([*reply_blocks[:-1], refreshed_guidance])
+                    else:
+                        message = f"{message}\n\n{refreshed_guidance}"
+                expected_machine_adaptation_cache_keys = (
+                    refreshed_cache_keys or None
+                )
+                expected_machine_groups = refreshed_reply_context.get(
+                    "verified_machine_groups"
+                )
+                expected_machine_cache_key = refreshed_reply_context.get(
+                    "machine_cache_key"
+                )
+                try:
+                    expected_machine_projection_version = self._machine_projection_version(repo)
+                except Exception:
+                    expected_machine_projection_version = ""
+                refreshed_status = (
+                    final_state.get("status") if isinstance(final_state, dict) else ""
+                )
+                review_context_confirmed = bool(
+                    refreshed_reply_context.get("review_context_valid") is True
+                    and refreshed_reply_context.get("head_sha") == expected_head
+                    and refreshed_reply_context.get("round_id") == expected_round_id
+                )
+                expected_review_evidence = (
+                    final_state.get("review_evidence")
+                    if review_context_confirmed
+                    and refreshed_status in {"deploy-ready", "deploy-requested"}
+                    and isinstance(final_state, dict)
+                    and isinstance(final_state.get("review_evidence"), dict)
+                    else None
+                )
+                expected_review_validation_context = refreshed_reply_context.get(
+                    "review_validation"
+                )
+                if expected_review_evidence is not None:
+                    review_still_current = await self._current_review_comment_snapshot_matches_state(
+                        repo, pr_number, expected_head, final_state, final_pr,
+                        comments=comments,
+                        validation_context=expected_review_validation_context,
+                    )
+                    if not review_still_current:
+                        review_context_confirmed = False
+                        expected_review_evidence = None
+                        expected_review_validation_context = None
+                        expected_machine_projection_version = ""
+                        expected_machine_adaptation_cache_keys = None
+                        message = await self._safe_machine_guidance_reply(
+                            message, final_labels, final_state,
+                            repo=repo, pr_number=pr_number, pr=final_pr,
+                            review_evidence_valid=False,
+                            machine_groups=expected_machine_groups,
+                            result=result,
+                            allow_remote_upload_lookup=False,
+                        )
+            else:
+                message = await self._safe_machine_guidance_reply(
+                    message, final_labels, final_state,
+                    repo=repo, pr_number=pr_number, pr=final_pr,
+                    review_evidence_valid=review_context_confirmed,
+                    machine_snapshot_historical=machine_failure == "cache_expired",
+                    machine_groups=(
+                        expected_machine_groups
+                        if machine_failure == "cache_expired" else None
+                    ),
+                    result=result, allow_remote_upload_lookup=False,
+                )
+                expected_machine_adaptation_cache_keys = None
+                expected_machine_groups = None
+                expected_machine_cache_key = None
+            if result == "rejected":
+                qa = self._final_reply_qa(
+                    final_pr, final_labels, topic, message,
+                    expected_parse_error or "",
+                )
         machine_failure = machine_guidance_failure()
         if machine_failure:
             logger.info(
@@ -15185,6 +15498,11 @@ class DeployController:
                 message, final_labels, final_state,
                 repo=repo, pr_number=pr_number, pr=final_pr,
                 review_evidence_valid=review_context_confirmed,
+                machine_snapshot_historical=machine_failure == "cache_expired",
+                machine_groups=(
+                    expected_machine_groups
+                    if machine_failure == "cache_expired" else None
+                ),
                 result=result, allow_remote_upload_lookup=False,
             )
             if result == "rejected":
@@ -15192,31 +15510,8 @@ class DeployController:
                     final_pr, final_labels, topic, message,
                     expected_parse_error or "",
                 )
-            expected_machine_projection_version = ""
             expected_machine_adaptation_cache_keys = None
-        # Review-source revalidation performs GitHub awaits. Check machine
-        # authorization and cache freshness afterward so syntax-error replies
-        # can be downgraded using the latest local projection immediately
-        # before the write.
-        machine_failure = machine_guidance_failure()
-        if machine_failure:
-            logger.info(
-                "final machine guidance changed during Review revalidation %s#%s comment_id=%s reason=%s",
-                repo, pr_number, comment_id, machine_failure,
-            )
-            message = await self._safe_machine_guidance_reply(
-                message, final_labels, final_state,
-                repo=repo, pr_number=pr_number, pr=final_pr,
-                review_evidence_valid=review_context_confirmed,
-                result=result, allow_remote_upload_lookup=False,
-            )
-            if result == "rejected":
-                qa = self._final_reply_qa(
-                    final_pr, final_labels, topic, message,
-                    expected_parse_error or "",
-                )
-            expected_machine_projection_version = ""
-            expected_machine_adaptation_cache_keys = None
+            rebind_authorized_machine_projection()
 
         # Review validation above may perform GitHub reads. Refresh the PR,
         # hidden state and status once more at the write boundary; if they
@@ -15229,6 +15524,10 @@ class DeployController:
             write_origin = (
                 await self.proxy.get_comment(repo, comment_id)
                 if expected_source_comment_identity is not None else None
+            )
+            write_comments = (
+                await self.proxy.get_issue_comments(repo, pr_number)
+                if expected_review_evidence is not None else None
             )
         except Exception as exc:
             logger.info(
@@ -15280,7 +15579,8 @@ class DeployController:
             return False
         write_context_changed = (
             write_head != expected_head
-            or write_state != expected_state
+            or self._reply_business_state_signature(write_state)
+            != self._reply_business_state_signature(expected_state)
             or write_round_id != expected_round_id
             or write_status_labels != expected_status_labels
         )
@@ -15306,10 +15606,41 @@ class DeployController:
                 write_state if isinstance(write_state, dict)
                 and write_state.get("head_sha") == write_head else None
             )
+            write_review_context_confirmed = bool(
+                review_context_confirmed
+                and expected_review_evidence is not None
+                and isinstance(expected_state, dict)
+                and isinstance(write_state, dict)
+                and write_state.get("review_evidence") == expected_review_evidence
+                and self._canonical_component_snapshot(
+                    write_state.get("components", [])
+                ) == self._canonical_component_snapshot(
+                    expected_state.get("components", [])
+                )
+            )
+            if (not write_review_context_confirmed
+                    and review_context_confirmed
+                    and isinstance(write_state, dict)
+                    and write_state.get("head_sha") == write_head
+                    and write_round_id == expected_round_id
+                    and isinstance(write_state.get("review_evidence"), dict)
+                    and isinstance(write_state.get("components"), list)):
+                write_review_validation_context: dict = {}
+                write_review_context_confirmed = await self._fresh_review_evidence_matches_state(
+                    repo, pr_number, write_head, write_state["review_evidence"],
+                    expected_components=write_state["components"],
+                    validation_context=write_review_validation_context,
+                    pr_snapshot=write_pr,
+                    comments=write_comments,
+                )
+                if write_review_context_confirmed:
+                    expected_review_validation_context = write_review_validation_context
+                    expected_review_evidence = write_state["review_evidence"]
             message = await self._safe_machine_guidance_reply(
                 message, write_labels, safe_state,
                 repo=repo, pr_number=pr_number, pr=write_pr,
-                review_evidence_valid=False, result=result,
+                review_evidence_valid=write_review_context_confirmed,
+                result=result,
                 allow_remote_upload_lookup=False,
             )
             expected_head = write_head
@@ -15319,15 +15650,44 @@ class DeployController:
             expected_pr_draft = write_pr.get("draft")
             expected_round_id = write_round_id
             expected_status_labels = write_status_labels
-            expected_review_evidence = None
-            expected_machine_projection_version = ""
             expected_machine_adaptation_cache_keys = None
-            review_context_confirmed = False
+            review_context_confirmed = write_review_context_confirmed
+            if not write_review_context_confirmed:
+                expected_review_evidence = None
             if result == "rejected":
                 qa = self._final_reply_qa(
                     write_pr, write_labels, topic, message,
                     expected_parse_error or "",
                 )
+        elif isinstance(write_state, dict):
+            expected_state = write_state
+        if expected_review_evidence is not None:
+            write_review_context_confirmed = await self._current_review_comment_snapshot_matches_state(
+                repo, pr_number, write_head, write_state, write_pr,
+                comments=write_comments,
+                validation_context=expected_review_validation_context,
+            )
+            if not write_review_context_confirmed:
+                message = await self._safe_machine_guidance_reply(
+                    message, write_labels, write_state,
+                    repo=repo, pr_number=pr_number, pr=write_pr,
+                    review_evidence_valid=False,
+                    result=result,
+                    allow_remote_upload_lookup=False,
+                )
+                expected_review_evidence = None
+                expected_review_validation_context = None
+                expected_machine_projection_version = ""
+                expected_machine_adaptation_cache_keys = None
+                expected_machine_groups = None
+                review_context_confirmed = False
+                if result == "rejected":
+                    qa = self._final_reply_qa(
+                        write_pr, write_labels, topic, message,
+                        expected_parse_error or "",
+                    )
+            else:
+                review_context_confirmed = True
         # No approval command survives a changed-context fallback. When the
         # snapshot stayed fixed, ensure its local authorization/cache binding
         # is still current immediately before issuing the comment write.
@@ -15340,13 +15700,17 @@ class DeployController:
             message = await self._safe_machine_guidance_reply(
                 message, write_labels, write_state,
                 repo=repo, pr_number=pr_number, pr=write_pr,
-                review_evidence_valid=False, result=result,
+                review_evidence_valid=review_context_confirmed,
+                machine_snapshot_historical=machine_failure == "cache_expired",
+                machine_groups=(
+                    expected_machine_groups
+                    if machine_failure == "cache_expired" else None
+                ),
+                result=result,
                 allow_remote_upload_lookup=False,
             )
-            expected_machine_projection_version = ""
             expected_machine_adaptation_cache_keys = None
-            expected_review_evidence = None
-            review_context_confirmed = False
+            rebind_authorized_machine_projection()
             if result == "rejected":
                 qa = self._final_reply_qa(
                     write_pr, write_labels, topic, message,
@@ -15471,6 +15835,8 @@ class DeployController:
         self, message: str, labels, state: dict | None, *,
         repo: str = "", pr_number: int = 0, pr: dict | None = None,
         review_evidence_valid: bool = False,
+        machine_snapshot_historical: bool = False,
+        machine_groups: list[dict] | None = None,
         result: str = "rejected",
         allow_remote_upload_lookup: bool = True,
     ) -> str:
@@ -15546,18 +15912,92 @@ class DeployController:
             pass
 
         status_command = "请执行 `/deploy_status` 查询最新部署和机器状态。"
+        historical_machine_details: list[str] = []
+        if machine_snapshot_historical:
+            components = state.get("components", []) if isinstance(state, dict) else []
+            for group in machine_groups if isinstance(machine_groups, list) else []:
+                if (not isinstance(group, dict)
+                        or group.get("repo_authorized") is not True
+                        or group.get("identity_confirmed") is not True):
+                    continue
+                requested_ids = {
+                    item.get("component_id") for item in components
+                    if isinstance(item, dict) and isinstance(item.get("component_id"), str)
+                } if isinstance(components, list) else set()
+                compatible_ids = {
+                    item for item in group.get("compatible_component_ids", [])
+                    if isinstance(item, str)
+                } if isinstance(group.get("compatible_component_ids", []), (list, tuple, set)) else set()
+                compatible_ids.intersection_update(requested_ids)
+                alias = str(group.get("alias", "") or "").strip()
+                if not alias or not compatible_ids:
+                    continue
+                if group.get("approval_available") is True:
+                    component_label = self._component_summary_labels(
+                        sorted(compatible_ids), components,
+                    )
+                    owners = self._runtime_transition_owner_labels(
+                        group.get("owners", [])
+                        if isinstance(group.get("owners"), list) else [],
+                    )
+                    if self._is_test_only_pr(pr):
+                        user = pr.get("user", {}) if isinstance(pr, dict) else {}
+                        author = str(user.get("login", "") or "").strip() \
+                            if isinstance(user, dict) else ""
+                        owners = [owner for owner in owners
+                                  if author and owner.casefold() == author.casefold()]
+                    fields = [f"机器 `{comments_mod._escape(alias)}`"]
+                    if component_label:
+                        fields.append(
+                            f"兼容组件：{comments_mod._escape(component_label)}"
+                        )
+                    if owners:
+                        fields.append(f"负责人：{'、'.join(owners)}")
+                    historical_machine_details.append(
+                        "- " + "；".join(fields)
+                        + "；上次检查时身份和组件兼容性已确认，当前连接状态尚未确认。"
+                    )
+                else:
+                    group_details = self._machine_blocking_summary(
+                        [group], components if isinstance(components, list) else [], pr=pr,
+                    )
+                    for line in group_details[1:]:
+                        if "检查地址" in line:
+                            continue
+                        historical_machine_details.append(
+                            line.replace("设备网络暂时不可达", "上次检查时设备网络暂时不可达")
+                            .replace("设备当前无法连接", "上次检查时设备无法连接")
+                            .replace("设备鉴权失败", "上次检查时设备鉴权失败")
+                            .replace("设备访问凭证未配置", "上次检查时设备访问凭证未配置")
+                            .replace("Agent Core 未确认", "上次检查时 Agent Core 未确认")
+                            .replace("当前不能审批", "当时不能审批")
+                        )
         if status == "review-required":
             next_step = "请由 PR 作者执行 `/request_bot_review`，然后等待审核和构建结果。"
         elif status == "reviewing":
             next_step = f"审核和镜像构建正在进行，请等待完成，暂时不要部署。{status_command}"
         elif status == "deploy-ready":
-            if isinstance(policy_status, dict) and policy_status.get("authorized") is not True:
+            if not review_evidence_valid:
+                lines = [
+                    "当前提交的审核和镜像构建结果暂时无法确认；暂不提供部署审批命令。"
+                ]
+            elif isinstance(policy_status, dict) and policy_status.get("authorized") is not True:
                 lines = ["当前仓库的机器授权不可用，暂时不能审批。"]
             elif (isinstance(policy_status, dict)
                   and policy_status.get("machines_configured") is not True):
                 lines = ["当前仓库没有有效的授权机器配置，暂时不能审批。"]
+            elif (machine_snapshot_historical and historical_machine_details):
+                lines = [
+                    "上次机器检查结果（历史信息，当前连接状态尚未确认）：",
+                    *historical_machine_details,
+                ]
             else:
                 lines = ["当前没有可确认的机器审批地址，暂时不能执行部署审批。"]
+            if (review_evidence_valid
+                    and isinstance(policy_status, dict)
+                    and policy_status.get("authorized") is True
+                    and policy_status.get("machines_configured") is True):
+                lines.insert(0, "审核和构建已经完成；当前无法执行部署审批。")
             if (review_evidence_valid
                     and policy_projection_current
                     and isinstance(policy_status, dict)
@@ -15570,14 +16010,26 @@ class DeployController:
             lines.append(status_command)
             next_step = "\n".join(lines)
         elif status == "deploy-requested":
-            if isinstance(policy_status, dict) and policy_status.get("authorized") is not True:
+            if not review_evidence_valid:
+                next_step = (
+                    "当前提交的审核和镜像构建结果暂时无法确认；暂不提供部署审批命令。"
+                    "部署申请已经提交，不需要重复申请。"
+                    + status_command
+                )
+            elif isinstance(policy_status, dict) and policy_status.get("authorized") is not True:
                 blocker = "当前仓库机器授权不可用，暂时不能审批。"
             elif (isinstance(policy_status, dict)
                   and policy_status.get("machines_configured") is not True):
                 blocker = "当前仓库没有有效的授权机器配置，暂时不能审批。"
+            elif (machine_snapshot_historical and historical_machine_details):
+                blocker = (
+                    "上次机器检查结果（历史信息，当前连接状态尚未确认）："
+                    + "\n" + "\n".join(historical_machine_details)
+                )
             else:
                 blocker = "当前没有可确认的审批地址。"
-            next_step = f"部署申请已经提交，{blocker}不要重复申请。{status_command}"
+            if review_evidence_valid:
+                next_step = f"部署申请已经提交，{blocker}不要重复申请。{status_command}"
         elif status == "deploying":
             next_step = f"部署正在进行，请等待完成，不要重复审批。{status_command}"
         elif status == "testing":
@@ -16170,6 +16622,7 @@ class DeployController:
         _retry_count: int = 0, cache_only: bool = False,
         cache_validation_keys: list[tuple] | None = None,
         machine_probe_deadline: float | None = None,
+        reply_context: dict | None = None,
     ) -> str:
         """Return next-step guidance from the current GitHub status label.
 
@@ -16188,22 +16641,30 @@ class DeployController:
         cache_validation_keys = (
             cache_validation_keys if cache_validation_keys is not None else []
         )
+        initial_reply_snapshot = (
+            reply_context.pop("_initial_snapshot", None)
+            if isinstance(reply_context, dict) else None
+        )
         machine_projection_version = ""
         machine_cache_key = None
         cache_status = ""
         cache_components: list[dict] = []
         verified_guidance_groups: list[dict] = []
+        review_evidence_confirmed = False
 
         async def retry_with_current_context() -> str:
             # A changed HEAD/status/projection invalidates keys from the prior
             # attempt. Preserve the caller's list, but bind it only to the retry.
             cache_validation_keys.clear()
+            if isinstance(reply_context, dict):
+                reply_context.clear()
             return await self._lifecycle_next_action_guidance(
                 repo, pr_number, detail=detail,
                 _retry_count=_retry_count + 1,
                 cache_only=cache_only,
                 cache_validation_keys=cache_validation_keys,
                 machine_probe_deadline=machine_probe_deadline,
+                reply_context=reply_context,
             )
 
         def current_machine_probe_deadline() -> float:
@@ -16212,7 +16673,87 @@ class DeployController:
                 machine_probe_deadline = (
                     time.monotonic() + COMMAND_GUIDANCE_MACHINE_PROBE_BUDGET_SECONDS
                 )
+            if isinstance(reply_context, dict):
+                reply_context["machine_probe_deadline"] = machine_probe_deadline
             return machine_probe_deadline
+
+        def historical_machine_guidance(
+            candidate_state: dict, candidate_pr: dict, status: str,
+        ) -> str:
+            candidate_components = candidate_state.get("components", [])
+            candidate_components = (
+                candidate_components if isinstance(candidate_components, list) else []
+            )
+            requested_ids = {
+                component.get("component_id") for component in candidate_components
+                if isinstance(component, dict)
+                and isinstance(component.get("component_id"), str)
+            }
+            details: list[str] = []
+            for group in verified_guidance_groups:
+                if (not isinstance(group, dict)
+                        or group.get("repo_authorized") is not True
+                        or group.get("identity_confirmed") is not True):
+                    continue
+                compatible_ids = {
+                    item for item in group.get("compatible_component_ids", [])
+                    if isinstance(item, str)
+                } if isinstance(group.get("compatible_component_ids", []), (list, tuple, set)) else set()
+                compatible_ids.intersection_update(requested_ids)
+                if not compatible_ids:
+                    continue
+                alias = str(group.get("alias", "") or "").strip()
+                if not alias:
+                    continue
+                if group.get("approval_available") is True:
+                    component_label = self._component_summary_labels(
+                        sorted(compatible_ids), candidate_components,
+                    )
+                    owner_values = group.get("owners", [])
+                    owners = self._runtime_transition_owner_labels(
+                        owner_values if isinstance(owner_values, list) else [],
+                    )
+                    if self._is_test_only_pr(candidate_pr):
+                        user = candidate_pr.get("user", {})
+                        author = str(user.get("login", "") or "").strip() \
+                            if isinstance(user, dict) else ""
+                        owners = [owner for owner in owners
+                                  if author and owner.casefold() == author.casefold()]
+                    fields = [f"机器 `{comments_mod._escape(alias)}`"]
+                    if component_label:
+                        fields.append(
+                            f"兼容组件：{comments_mod._escape(component_label)}"
+                        )
+                    if owners:
+                        fields.append(f"负责人：{'、'.join(owners)}")
+                    details.append(
+                        "- " + "；".join(fields)
+                        + "；上次检查时身份、兼容性和连接已确认，当前尚未重新确认。"
+                    )
+                else:
+                    group_details = self._machine_blocking_summary(
+                        [group], candidate_components, pr=candidate_pr,
+                    )
+                    for line in group_details[1:]:
+                        if "检查地址" in line:
+                            continue
+                        details.append(line.replace("当前不能审批", "当时不能审批"))
+            if not details:
+                details = ["上次机器检查没有确认可审批地址。"]
+            lines = [
+                "上次机器检查结果（历史信息，当前连接状态尚未确认）：",
+                *details,
+            ]
+            if status == "deploy-ready":
+                lines.insert(0, "审核和构建已经完成；当前无法执行部署审批。")
+                if review_evidence_confirmed:
+                    lines.append(
+                        "PR 作者可以选择执行 `/request_deploy`；这是可选步骤，不是审批前置条件。"
+                    )
+            else:
+                lines.insert(0, "部署申请已经提交，不需要重复申请。")
+            lines.append("可执行 `/deploy_status` 查询最新机器状态。")
+            return "\n".join(lines)
 
         def parse_status_labels(labels):
             status_labels = [
@@ -16260,6 +16801,7 @@ class DeployController:
             return ""
 
         async def confirm_machine_guidance():
+            nonlocal review_evidence_confirmed
             final_pr = await self.proxy.get_pr(repo, pr_number)
             if (not isinstance(final_pr, dict) or final_pr.get("state") != "open"
                     or final_pr.get("merged") or final_pr.get("draft")):
@@ -16306,23 +16848,25 @@ class DeployController:
             if final_safety_message:
                 return final_safety_message
 
-            business_keys = (
-                "review_evidence", "components", "deployments",
-                "runtime_redeploy", "runtime_checks", "command",
-            )
-            if any(final_state.get(key) != state.get(key) for key in business_keys):
+            if (self._reply_business_state_signature(final_state)
+                    != self._reply_business_state_signature(state)):
                 if _retry_count < 1:
                     return await retry_with_current_context()
                 return status_sync_conflict
             if lifecycle_status in {"deploy-ready", "deploy-requested"}:
                 components = final_state.get("components", [])
-                if (not isinstance(components, list)
-                        or not await self._fresh_review_evidence_matches_state(
+                if reply_context is None:
+                    review_matches = bool(
+                        isinstance(components, list)
+                        and await self._fresh_review_evidence_matches_state(
                             repo, pr_number, final_head,
                             final_state.get("review_evidence", {}),
                             expected_components=components,
-                        )):
-                    return status_sync_conflict
+                        )
+                    )
+                    if not review_matches:
+                        return status_sync_conflict
+                    review_evidence_confirmed = True
                 try:
                     latest_projection = self._machine_projection_version(repo)
                     latest_policy_status = self.policy.repo_policy_status(repo)
@@ -16344,7 +16888,13 @@ class DeployController:
                         return await retry_with_current_context()
                     return status_unavailable
                 latest_groups = self._cached_machine_adaptation(machine_cache_key)
-                if latest_groups is None or latest_groups != verified_guidance_groups:
+                if latest_groups is None:
+                    return historical_machine_guidance(
+                        final_state, final_pr, final_lifecycle_status,
+                    )
+                if latest_groups != verified_guidance_groups:
+                    if _retry_count < 1:
+                        return await retry_with_current_context()
                     return status_unavailable
                 latest_cache_key = self._machine_adaptation_cache_key(
                     repo, pr_number, final_head, round_id_for_state(final_state),
@@ -16486,7 +17036,20 @@ class DeployController:
             )
 
         try:
-            pr = await self.proxy.get_pr(repo, pr_number)
+            initial_snapshot_valid = (
+                isinstance(initial_reply_snapshot, dict)
+                and isinstance(initial_reply_snapshot.get("pr"), dict)
+                and isinstance(initial_reply_snapshot.get("state"), dict)
+                and isinstance(initial_reply_snapshot.get("labels"), list)
+            )
+            if initial_snapshot_valid:
+                pr = initial_reply_snapshot["pr"]
+                labels = initial_reply_snapshot["labels"]
+                state = initial_reply_snapshot["state"]
+            else:
+                pr = await self.proxy.get_pr(repo, pr_number)
+                labels = await self.proxy.get_issue_labels(repo, pr_number)
+                state = await self.proxy.read_hidden_state(repo, pr_number)
             if (not isinstance(pr, dict) or pr.get("state") != "open"
                     or pr.get("merged") or pr.get("draft")):
                 return "这个 PR 目前不能部署。请在 PR 保持开放、未合并且非草稿时再操作。"
@@ -16494,7 +17057,6 @@ class DeployController:
             if not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}", head):
                 return status_unavailable
 
-            labels = await self.proxy.get_issue_labels(repo, pr_number)
             status_snapshot = parse_status_labels(labels)
             if status_snapshot is None:
                 logger.warning(
@@ -16510,7 +17072,6 @@ class DeployController:
             if len(status_labels) != 1:
                 return status_unavailable
 
-            state = await self.proxy.read_hidden_state(repo, pr_number)
             if not isinstance(state, dict):
                 logger.error(
                     "SECURITY lifecycle status label has no usable hidden data "
@@ -16594,14 +17155,61 @@ class DeployController:
                         "当前提交的审核和镜像构建证据暂时无法确认。"
                         "请执行 `/deploy_status` 查询状态，确认审核和构建后再审批。"
                     )
-                if (not await self._fresh_review_evidence_matches_state(
-                            repo, pr_number, head, review_evidence,
-                            expected_components=components,
-                        )):
+                review_matches = bool(
+                    isinstance(reply_context, dict)
+                    and isinstance(reply_context.get("review_validation"), dict)
+                    and reply_context["review_validation"].get("validated") is True
+                    and reply_context["review_validation"].get("repo") == repo
+                    and reply_context["review_validation"].get("pr_number") == pr_number
+                    and reply_context["review_validation"].get("head_sha") == head
+                    and reply_context["review_validation"].get("review_evidence_identity")
+                    == self._review_evidence_identity(review_evidence)
+                    and reply_context["review_validation"].get("component_snapshot")
+                    == self._canonical_component_snapshot(components)
+                    and reply_context["review_validation"].get("pr_identity")
+                    == self._review_validation_pr_identity(latest_pr)
+                    and reply_context.get("review_context_valid") is True
+                    and reply_context.get("head_sha") == head
+                    and reply_context.get("round_id") == round_id_for_state(state)
+                    and reply_context.get("status") == lifecycle_status
+                    and reply_context.get("review_evidence_identity")
+                    == self._review_evidence_identity(review_evidence)
+                    and reply_context.get("component_snapshot")
+                    == self._canonical_component_snapshot(components)
+                )
+                if not review_matches:
+                    refreshed_review_validation: dict = {}
+                    review_matches = await self._fresh_review_evidence_matches_state(
+                        repo, pr_number, head, review_evidence,
+                        expected_components=components,
+                        validation_context=refreshed_review_validation,
+                        pr_snapshot=latest_pr,
+                    )
+                    if review_matches and isinstance(reply_context, dict):
+                        reply_context["review_validation"] = refreshed_review_validation
+                if not review_matches:
                     return status_sync_conflict if status_conflict else (
                         "当前提交的审核或镜像构建证据还在确认。"
                         "请执行 `/deploy_status` 查询状态，确认审核和构建后再审批。"
                     )
+                review_evidence_confirmed = True
+                if isinstance(reply_context, dict):
+                    reply_context.update({
+                        "review_context_valid": True,
+                        "head_sha": head,
+                        "round_id": round_id_for_state(state),
+                        "status": lifecycle_status,
+                        "review_evidence_identity": self._review_evidence_identity(
+                            review_evidence,
+                        ),
+                        "component_snapshot": self._canonical_component_snapshot(
+                            components,
+                        ),
+                        "review_validation": (
+                            reply_context.get("review_validation")
+                            if isinstance(reply_context, dict) else None
+                        ),
+                    })
 
                 deployed_ids = _component_id_set(state.get("deployments", []))
                 remaining = [
@@ -16676,6 +17284,11 @@ class DeployController:
                 if (not reused_projection_cache
                         and machine_cache_key not in cache_validation_keys):
                     cache_validation_keys.append(machine_cache_key)
+                if isinstance(reply_context, dict):
+                    reply_context["verified_machine_groups"] = copy.deepcopy(
+                        verified_guidance_groups,
+                    )
+                    reply_context["machine_cache_key"] = machine_cache_key
                 groups = self._verified_groups_for_components(
                     verified_guidance_groups, remaining,
                 )
@@ -20850,22 +21463,67 @@ class DeployController:
         return state
 
 
+    @staticmethod
+    def _review_validation_pr_identity(pr: dict) -> dict | None:
+        if not isinstance(pr, dict):
+            return None
+        base = pr.get("base") if isinstance(pr.get("base"), dict) else {}
+        base_repo = base.get("repo") if isinstance(base.get("repo"), dict) else {}
+        user = pr.get("user") if isinstance(pr.get("user"), dict) else {}
+        head = pr.get("head") if isinstance(pr.get("head"), dict) else {}
+        if (type(pr.get("number")) is not int
+                or not isinstance(base_repo.get("full_name"), str)
+                or not str(user.get("id", "")).isdigit()
+                or not isinstance(user.get("login"), str)
+                or not isinstance(head.get("sha"), str)):
+            return None
+        return {
+            "number": pr["number"],
+            "base_repo": base_repo["full_name"].casefold(),
+            "author_id": str(user["id"]),
+            "author_login": user["login"].casefold(),
+            "head_sha": head["sha"],
+            "state": pr.get("state"),
+            "merged": pr.get("merged"),
+            "draft": pr.get("draft"),
+        }
+
     async def _current_review_comment_snapshot_matches_state(
         self, repo: str, pr_number: int, head_sha: str, state: dict,
         pr: dict, *, comments: list[dict] | None = None,
+        validation_context: dict | None = None,
     ) -> bool:
-        """Revalidate every source comment for a cached Review/run snapshot."""
+        """Compare a current reply snapshot to the same strict Review proof."""
+        persisted = state.get("review_evidence") if isinstance(state, dict) else None
+        components = state.get("components") if isinstance(state, dict) else None
         if (not isinstance(state, dict) or state.get("head_sha") != head_sha
-                or not isinstance(pr, dict)
-                or not self._review_recovery_pr_matches(
-                    pr, repo, pr_number, head_sha,
-                )):
-            return False
-        persisted = state.get("review_evidence")
-        components = state.get("components")
-        if (not isinstance(persisted, dict)
+                or not isinstance(persisted, dict)
                 or persisted.get("resolved_head_sha") != head_sha
-                or not isinstance(components, list) or not components):
+                or not isinstance(components, list) or not components
+                or not isinstance(pr, dict)
+                or not self._review_recovery_pr_matches(pr, repo, pr_number, head_sha)):
+            return False
+        if (not isinstance(validation_context, dict)
+                or validation_context.get("validated") is not True):
+            refreshed_context = (
+                validation_context if isinstance(validation_context, dict) else {}
+            )
+            return await self._fresh_review_evidence_matches_state(
+                repo, pr_number, head_sha, persisted,
+                expected_components=components, validation_context=refreshed_context,
+                pr_snapshot=pr, comments=comments,
+            )
+        expected_pr_identity = validation_context.get("pr_identity")
+        current_pr_identity = self._review_validation_pr_identity(pr)
+        if (validation_context.get("repo") != repo
+                or validation_context.get("pr_number") != pr_number
+                or validation_context.get("head_sha") != head_sha
+                or current_pr_identity != expected_pr_identity):
+            return False
+        if (self._review_evidence_identity(persisted)
+                != validation_context.get("review_evidence_identity")
+                or self._canonical_component_snapshot(components)
+                != validation_context.get("component_snapshot")):
             return False
         try:
             if comments is None:
@@ -20874,108 +21532,57 @@ class DeployController:
                 return False
             build_comment_id = persisted.get("build_comment_id")
             if (type(build_comment_id) is not int or build_comment_id <= 0
-                    or self._has_untrusted_newer_review_comment(
-                        comments, build_comment_id,
-                    )):
+                    or self._has_untrusted_newer_review_comment(comments, build_comment_id)):
                 return False
-            evidence = self._extract_trusted_review_evidence(
-                comments, head_sha=head_sha,
-            )
+            evidence = self._extract_trusted_review_evidence(comments, head_sha=head_sha)
             if (evidence is None or not evidence.run_binding_valid
                     or evidence.request_comment is None
-                    or evidence.test_results_block_deployment):
+                    or evidence.test_results_block_deployment
+                    or evidence.code_review_binding
+                    != validation_context.get("code_review_binding")):
                 return False
             current_snapshot = self._review_evidence_snapshot(evidence, head_sha)
             if (self._review_evidence_identity(current_snapshot)
                     != self._review_evidence_identity(persisted)):
                 return False
+            source_comments = validation_context.get("source_comments")
+            comments_by_id = {
+                item.get("id"): item for item in comments if isinstance(item, dict)
+            }
+            if not isinstance(source_comments, dict):
+                return False
+            for comment_id_text, expected_fingerprint in source_comments.items():
+                try:
+                    comment_id = int(comment_id_text)
+                except (TypeError, ValueError):
+                    return False
+                comment = comments_by_id.get(comment_id)
+                if (self._review_recovery_comment_fingerprint(comment)
+                        != expected_fingerprint):
+                    return False
             request = evidence.request_comment
             request_user = request.get("user") if isinstance(request, dict) else None
-            pr_user = pr.get("user")
-            if (not isinstance(request, dict)
-                    or type(request.get("id")) is not int
-                    or request.get("id") <= 0
+            pr_user = pr.get("user") if isinstance(pr.get("user"), dict) else {}
+            if (not isinstance(request, dict) or not isinstance(request_user, dict)
                     or request.get("created_at") != request.get("updated_at")
-                    or not isinstance(request_user, dict)
-                    or not isinstance(pr_user, dict)
-                    or not isinstance(request_user.get("login"), str)
-                    or not isinstance(pr_user.get("login"), str)
-                    or not str(request_user.get("id", "")).isdigit()
-                    or not str(pr_user.get("id", "")).isdigit()):
+                    or str(request_user.get("id", ""))
+                    != validation_context.get("request_author_id")
+                    or str(request_user.get("login", "")).casefold()
+                    != validation_context.get("request_author_login")
+                    or not self._review_recovery_comment_is_scoped(
+                        repo, pr_number, request.get("id"), request,
+                        str(request_user.get("id", "")), request_user.get("login", ""),
+                    )):
                 return False
-            request_id = request.get("id")
-            request_login = request_user.get("login")
-            if not self._review_recovery_comment_is_scoped(
-                    repo, pr_number, request_id, request,
-                    str(request_user.get("id", "")), request_login):
-                return False
-
-            # Bind each selected Build, Test, and Code Review comment to the
-            # expected PR and exact trusted bot identity. Capture all selected
-            # source fields so edits, replacements, or a newer run during the
-            # authorization lookup invalidate this cached snapshot.
-            comments_by_id = {
-                comment.get("id"): comment for comment in comments
-                if isinstance(comment, dict)
-            }
-            selected_ids = [evidence.build_comment_id]
-            if evidence.test_comment_id > 0:
-                selected_ids.append(evidence.test_comment_id)
-            selected_ids.append(evidence.code_review_comment_id)
-            selected_ids.append(request_id)
-            expected_fingerprints = {}
-            for comment_id in selected_ids:
-                if type(comment_id) is not int or comment_id <= 0:
-                    return False
-                selected_comment = comments_by_id.get(comment_id)
-                if (comment_id != request_id
-                        and not self._review_recovery_comment_is_scoped(
-                            repo, pr_number, comment_id, selected_comment,
-                            self.config.review_comment_author_id,
-                            self.config.review_comment_author_login,
-                            allow_edited=True,
-                        )):
-                    return False
-                fingerprint = self._review_recovery_comment_fingerprint(
-                    selected_comment,
-                )
-                if fingerprint is None:
-                    return False
-                expected_fingerprints[comment_id] = fingerprint
-
-            same_author = (
-                str(request_user.get("id")) == str(pr_user.get("id"))
-                and request_user["login"].casefold() == pr_user["login"].casefold()
-            )
-            if not same_author:
+            if (str(request_user.get("id", "")) != str(pr_user.get("id", ""))
+                    or str(request_user.get("login", "")).casefold()
+                    != str(pr_user.get("login", "")).casefold()):
                 permission = await self.proxy.collaborator_permission(
                     repo, request_user["login"],
                 )
                 if not Policy.collaborator_can_approve(permission):
                     return False
-            failure_reason: list[str] = []
-            validated = await self._review_evidence_from_comments(
-                repo, pr_number, head_sha, comments,
-                require_exact_pr_context=True,
-                resolved_head=head_sha,
-                expected_review_comment_fingerprints=expected_fingerprints,
-                failure_reason=failure_reason,
-            )
-            if (validated is None or not validated.run_binding_valid
-                    or validated.head_sha != head_sha):
-                logger.info(
-                    "current review run binding unavailable %s#%s reason=%s",
-                    repo, pr_number,
-                    failure_reason[0] if failure_reason else "review_unconfirmed",
-                )
-                return False
-            validated_snapshot = self._review_evidence_snapshot(
-                validated, head_sha,
-            )
-            return (
-                self._review_evidence_identity(validated_snapshot)
-                == self._review_evidence_identity(persisted)
-            )
+            return True
         except Exception as exc:
             logger.info(
                 "current review comment snapshot unavailable %s#%s reason=%s",
@@ -20987,13 +21594,26 @@ class DeployController:
         self, repo: str, pr_number: int, fresh_head: str,
         persisted_review_evidence: dict,
         *, expected_components: list[dict] | None = None,
+        validation_context: dict | None = None,
+        pr_snapshot: dict | None = None,
+        comments: list[dict] | None = None,
     ):
-        """Fresh-read PR Conversation and validate evidence matches persisted snapshot."""
+        """Validate PR identity, all Review sources, binding and component matrix."""
         try:
-            comments = await self.proxy.get_issue_comments(repo, pr_number)
+            if pr_snapshot is None:
+                pr_snapshot = await self.proxy.get_pr(repo, pr_number)
+            if not self._review_recovery_pr_matches(
+                pr_snapshot, repo, pr_number, fresh_head,
+            ):
+                return False
+            if comments is None:
+                comments = await self.proxy.get_issue_comments(repo, pr_number)
         except Exception:
             return False
         if not isinstance(comments, list):
+            return False
+        pr_identity = self._review_validation_pr_identity(pr_snapshot)
+        if pr_identity is None:
             return False
         persisted_build_id = persisted_review_evidence.get("build_comment_id")
         if (type(persisted_build_id) is int
@@ -21001,16 +21621,73 @@ class DeployController:
                     comments, persisted_build_id,
                 )):
             return False
-        evidence = await self._review_evidence_from_comments(repo, pr_number, fresh_head, comments)
-        if evidence is None:
+        evidence = self._extract_trusted_review_evidence(comments, head_sha=fresh_head)
+        if (evidence is None or not evidence.run_binding_valid
+                or evidence.request_comment is None
+                or evidence.test_results_block_deployment):
             return False
-        resolved_head = await self._resolve_review_evidence_for_head(
-            repo, fresh_head, evidence, pr_number=pr_number,
+        request = evidence.request_comment
+        request_user = request.get("user") if isinstance(request, dict) else None
+        if (not isinstance(request, dict) or type(request.get("id")) is not int
+                or request.get("id") <= 0
+                or request.get("created_at") != request.get("updated_at")
+                or not isinstance(request_user, dict)
+                or not str(request_user.get("id", "")).isdigit()
+                or not isinstance(request_user.get("login"), str)
+                or not self._review_recovery_comment_is_scoped(
+                    repo, pr_number, request["id"], request,
+                    str(request_user.get("id", "")), request_user["login"],
+                )):
+            return False
+        comments_by_id = {
+            comment.get("id"): comment for comment in comments
+            if isinstance(comment, dict)
+        }
+        selected_ids = [evidence.build_comment_id]
+        if evidence.test_comment_id > 0:
+            selected_ids.append(evidence.test_comment_id)
+        selected_ids.extend([evidence.code_review_comment_id, request["id"]])
+        source_comments: dict[str, dict] = {}
+        expected_fingerprints: dict[int, dict] = {}
+        for source_id in selected_ids:
+            if type(source_id) is not int or source_id <= 0:
+                return False
+            source = comments_by_id.get(source_id)
+            if source_id == request["id"]:
+                source_author_id = str(request_user.get("id", ""))
+                source_author_login = request_user["login"]
+            else:
+                source_author_id = self.config.review_comment_author_id
+                source_author_login = self.config.review_comment_author_login
+            if not self._review_recovery_comment_is_scoped(
+                repo, pr_number, source_id, source,
+                source_author_id, source_author_login,
+                allow_edited=source_id != request["id"],
+            ):
+                return False
+            fingerprint = self._review_recovery_comment_fingerprint(source)
+            if fingerprint is None:
+                return False
+            source_comments[str(source_id)] = fingerprint
+            expected_fingerprints[source_id] = fingerprint
+        failure_reason: list[str] = []
+        validated = await self._review_evidence_from_comments(
+            repo, pr_number, fresh_head, comments,
+            require_exact_pr_context=True,
+            expected_review_comment_fingerprints=expected_fingerprints,
+            failure_reason=failure_reason,
         )
-        if resolved_head != fresh_head:
+        if (validated is None or not validated.run_binding_valid
+                or validated.head_sha != fresh_head
+                or validated.code_review_binding != evidence.code_review_binding):
+            logger.info(
+                "fresh review run binding unavailable %s#%s reason=%s",
+                repo, pr_number,
+                failure_reason[0] if failure_reason else "review_unconfirmed",
+            )
             return False
         fresh_components = await self._build_component_snapshot(
-            repo, pr_number, fresh_head, self._review_build_infos(repo, evidence),
+            repo, pr_number, fresh_head, self._review_build_infos(repo, validated),
         )
         if not fresh_components:
             return False
@@ -21023,11 +21700,33 @@ class DeployController:
                 return False
             if any(c.get("resolved_platform") != get_deploy_platform() for c in expected_components):
                 return False
-        fresh_snapshot = self._review_evidence_snapshot(evidence, resolved_head)
-        return (
-            self._review_evidence_identity(fresh_snapshot)
-            == self._review_evidence_identity(persisted_review_evidence)
-        )
+        fresh_snapshot = self._review_evidence_snapshot(validated, fresh_head)
+        if (self._review_evidence_identity(fresh_snapshot)
+                != self._review_evidence_identity(persisted_review_evidence)):
+            return False
+        if isinstance(validation_context, dict):
+            pr_user = pr_snapshot.get("user", {})
+            validation_context.clear()
+            validation_context.update({
+                "validated": True,
+                "repo": repo,
+                "pr_number": pr_number,
+                "head_sha": fresh_head,
+                "pr_identity": pr_identity,
+                "review_evidence_identity": self._review_evidence_identity(fresh_snapshot),
+                "component_snapshot": self._canonical_component_snapshot(
+                    expected_components if expected_components is not None else fresh_components,
+                ),
+                "code_review_binding": validated.code_review_binding,
+                "source_comments": source_comments,
+                "request_author_id": str(request_user.get("id", "")),
+                "request_author_login": request_user.get("login", "").casefold(),
+                "pr_author_id": str(pr_user.get("id", ""))
+                    if isinstance(pr_user, dict) else "",
+                "pr_author_login": str(pr_user.get("login", "")).casefold()
+                    if isinstance(pr_user, dict) else "",
+            })
+        return True
 
 
     def _validate_hidden_state(self, state: dict) -> None:

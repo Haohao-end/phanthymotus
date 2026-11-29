@@ -2846,6 +2846,36 @@ class GitHubCommandWatcher:
             processing_duration_seconds=None,
         )
 
+    def _remember_recent_command_already_processed(self, repo, pr_number, comment_id):
+        key = (repo, pr_number, comment_id)
+        if not isinstance(self._recent_command_records.get(key), dict):
+            self._recent_command_records[key] = {
+                "repo": repo,
+                "pr_number": pr_number,
+                "comment_id": comment_id,
+                "event_type": "slash_command",
+                "status": "discovered",
+                "_created_sort": (float("-inf"), comment_id),
+            }
+            if len(self._recent_command_records) > 512:
+                evictable = [
+                    candidate for candidate in self._recent_command_records
+                    if candidate != key
+                    and candidate not in self._pending_baseline_notices
+                ] or [
+                    candidate for candidate in self._recent_command_records
+                    if candidate != key
+                ]
+                if evictable:
+                    oldest = min(
+                        evictable,
+                        key=lambda candidate: self._recent_command_records[
+                            candidate
+                        ].get("_discovered_monotonic", 0.0),
+                    )
+                    self._recent_command_records.pop(oldest, None)
+        self._mark_recent_command_already_processed(repo, pr_number, comment_id)
+
     def _recent_command_notice_posted(self, repo, pr_number, comment_id, topic) -> bool:
         record = self._recent_command_records.get((repo, pr_number, comment_id))
         if not isinstance(record, dict):
@@ -2873,20 +2903,23 @@ class GitHubCommandWatcher:
         )
         return any(phrase in visible for phrase in progress_phrases)
 
-    async def _read_final_command_result(self, repo, pr_number, comment_id):
+    async def _read_final_command_result(
+        self, repo, pr_number, comment_id, *, comments=None,
+    ):
         """Confirm the Service's final result bound to the source comment ID."""
         key = (repo, pr_number, comment_id)
         cached = self._confirmed_command_results.get(key)
         if cached in {"accepted", "rejected", "uncertain"}:
             return cached
-        try:
-            comments = await self.proxy.get_issue_comments(repo, pr_number)
-        except Exception as exc:
-            logger.warning(
-                "watcher final reply readback failed repo=%s pr=%s comment_id=%s reason=%s",
-                repo, pr_number, comment_id, _github_failure_reason(exc),
-            )
-            return None
+        if comments is None:
+            try:
+                comments = await self.proxy.get_issue_comments(repo, pr_number)
+            except Exception as exc:
+                logger.warning(
+                    "watcher final reply readback failed repo=%s pr=%s comment_id=%s reason=%s",
+                    repo, pr_number, comment_id, _github_failure_reason(exc),
+                )
+                return None
         if not isinstance(comments, list):
             return None
         reply_marker = re.compile(
@@ -3351,9 +3384,49 @@ class GitHubCommandWatcher:
             return False
 
         ok = True
+        reply_comments = None
+        reply_comments_loaded = False
+        reply_comments_failed = False
         for comment_id in pending:
             key = (repo, pr_number, comment_id)
             if comment_id <= persisted_cursor:
+                self._pending_baseline_notices.pop(key, None)
+                self._mark_recent_command_already_processed(
+                    repo, pr_number, comment_id,
+                )
+                continue
+            final_result = self._confirmed_command_results.get(key)
+            if final_result not in {"accepted", "rejected", "uncertain"}:
+                if not reply_comments_loaded:
+                    reply_comments_loaded = True
+                    try:
+                        reply_comments = await self.proxy.get_issue_comments(
+                            repo, pr_number,
+                        )
+                        if not isinstance(reply_comments, list):
+                            reply_comments_failed = True
+                            logger.warning(
+                                "watcher baseline notice reply readback failed repo=%s pr=%s reason=invalid_response",
+                                repo, pr_number,
+                            )
+                    except Exception as exc:
+                        reply_comments_failed = True
+                        logger.warning(
+                            "watcher baseline notice reply readback failed repo=%s pr=%s reason=%s",
+                            repo, pr_number, _github_failure_reason(exc),
+                        )
+                    if (yield_for_priority
+                            and self._developer_command_waiting_for_other_pr(
+                                repo, pr_number,
+                            )):
+                        return "yielded"
+                if reply_comments_failed:
+                    ok = False
+                    continue
+                final_result = await self._read_final_command_result(
+                    repo, pr_number, comment_id, comments=reply_comments,
+                )
+            if final_result is not None:
                 self._pending_baseline_notices.pop(key, None)
                 self._mark_recent_command_already_processed(
                     repo, pr_number, comment_id,
@@ -3452,6 +3525,80 @@ class GitHubCommandWatcher:
         candidates = {}
         newly_discovered_prs = set()
         new_developer_command_prs = set()
+        recent_pages = []
+        queued_priority = False
+        baseline_retry_advanced = False
+        priority_generation_advanced = False
+
+        def queue_fresh_commands(repo, comments, previous_comment_id_watermark):
+            nonlocal queued_priority, baseline_retry_advanced
+            nonlocal priority_generation_advanced
+            if (self.config.auth_valid is not True
+                    or repo not in self.config.active_repos
+                    or repo not in self.config.github_repos):
+                return
+            cutoff = self._repo_baseline_cutoff_utc.get(repo)
+            cutoff_is_authoritative = (
+                isinstance(cutoff, datetime)
+                and cutoff.tzinfo is not None
+                and cutoff.utcoffset() is not None
+            )
+            queue_changed = False
+            retry_advanced = False
+            for comment in comments[:100]:
+                if not isinstance(comment, dict) or self._is_foreign_bot_comment(comment):
+                    continue
+                number = self._recent_comment_pr_number(repo, comment)
+                created_at = self._parse_comment_time(comment.get("created_at"))
+                comment_id = comment.get("id")
+                body = comment.get("body", "")
+                if (number is None or created_at is None
+                        or type(comment_id) is not int or comment_id <= 0
+                        or not (isinstance(body, str)
+                                and (commands_mod.parse_command(body).is_command
+                                     or bool(commands_mod.detect_deployment_command_intent(body))))
+                        or self._is_trusted_review_completion(comment)):
+                    continue
+                if (type(previous_comment_id_watermark) is not int
+                        or comment_id <= previous_comment_id_watermark
+                        or not cutoff_is_authoritative
+                        or created_at <= cutoff.astimezone(timezone.utc)):
+                    continue
+                item = (repo, number)
+                key = (repo, number, comment_id)
+                if key in self._recent_command_records:
+                    continue
+                observed_key = self._observe_recent_command(
+                    repo, number, comment, created_at,
+                )
+                if observed_key is None:
+                    continue
+                self._recent_discovery_stats["eligible_commands"] += 1
+                if item not in newly_discovered_prs:
+                    self._recent_discovery_stats["newly_discovered_prs"] += 1
+                    newly_discovered_prs.add(item)
+                new_developer_command_prs.add(item)
+                retry_advanced = self._prioritize_new_external_baseline_retry(
+                    item, source="command",
+                ) or retry_advanced
+                was_queued = (
+                    item in self._priority_pr_queue
+                    or item in self._review_pr_pending_set
+                )
+                previous_source = self._priority_pr_sources.get(item)
+                if self._queue_priority_pr(item, "command"):
+                    self._mark_recent_command_queued(repo, number, comment_id)
+                    if (not was_queued
+                            or previous_source != self._priority_pr_sources.get(item)):
+                        queued_priority = True
+                        queue_changed = True
+            baseline_retry_advanced = retry_advanced or baseline_retry_advanced
+            if queue_changed or retry_advanced:
+                if not priority_generation_advanced:
+                    self._priority_generation += 1
+                    priority_generation_advanced = True
+                self._signal_wakeup()
+
         for repo in repos:
             if (not self.config.auth_valid or repo not in self.config.active_repos
                     or repo not in self.config.github_repos):
@@ -3535,8 +3682,20 @@ class GitHubCommandWatcher:
             )
             if repo.endswith("phanthymotus-driver"):
                 self._last_driver_poll = self._recent_discovery_at[repo]
+            recent_pages.append((
+                repo, comments, previous_comment_id_watermark,
+                current_comment_id_watermark,
+            ))
+            queue_fresh_commands(
+                repo, comments, previous_comment_id_watermark,
+            )
+
+        for (repo, comments, previous_comment_id_watermark,
+             current_comment_id_watermark) in recent_pages:
             per_pr = {}
             cutoff = self._repo_baseline_cutoff_utc.get(repo)
+            persisted_cursor_by_pr: dict[int, int | None] = {}
+            final_reply_comments_by_pr: dict[int, list | None] = {}
             for comment in comments[:100]:
                 self._recent_discovery_stats["recent_comments_received"] += 1
                 if not isinstance(comment, dict):
@@ -3595,16 +3754,114 @@ class GitHubCommandWatcher:
                     elif created_at <= cutoff.astimezone(timezone.utc):
                         is_filtered_by_cutoff = True
                         self._recent_discovery_stats["baseline_cutoff_filtered"] += 1
-                        logger.info(
-                            "watcher recent command filtered by baseline cutoff repo=%s pr=%s comment_id=%s created_at=%s cutoff=%s",
-                            repo, number, comment.get("id"), comment.get("created_at"),
-                            cutoff.astimezone(timezone.utc).isoformat(),
-                        )
                 comment_id = comment.get("id")
+                if is_command and (type(comment_id) is not int or comment_id <= 0):
+                    continue
                 was_known = (
                     type(comment_id) is int and comment_id > 0
                     and (repo, number, comment_id) in self._recent_command_records
                 )
+                is_new_comment = (
+                    type(previous_comment_id_watermark) is int
+                    and type(comment_id) is int
+                    and comment_id > previous_comment_id_watermark
+                )
+                if (is_command and not is_review_completion
+                        and not is_new_comment and new_developer_command_prs):
+                    # Fresh commands are already queued. Leave history for the
+                    # next discovery pass so its remote checks cannot compete.
+                    continue
+                if is_command:
+                    key = (repo, number, comment_id)
+                    observed_record = self._recent_command_records.get(key)
+                    if (isinstance(observed_record, dict)
+                            and observed_record.get("status") in {
+                                "handled", "already_processed", "processing",
+                            }):
+                        self._pending_baseline_notices.pop(key, None)
+                        continue
+                    # Fresh comments are revalidated by the serial command
+                    # path; discovery reconciles durable state for history.
+                    if not is_new_comment:
+                        if number not in persisted_cursor_by_pr:
+                            cached_cursor = None
+                            cached_hint = self._pr_reconcile_cache.get((repo, number))
+                            if (isinstance(cached_hint, dict)
+                                    and cached_hint.get("authorization_generation") == cutoff
+                                    and type(cached_hint.get("cursor")) is int
+                                    and cached_hint.get("cursor") >= 0):
+                                cached_cursor = cached_hint["cursor"]
+                            try:
+                                if cached_cursor is None or cached_cursor < comment_id:
+                                    persisted_state = await self.proxy.read_hidden_state(
+                                        repo, number,
+                                    )
+                                    persisted_cursor = (
+                                        persisted_state.get("last_processed_comment_id")
+                                        if isinstance(persisted_state, dict) else None
+                                    )
+                                    if (type(persisted_cursor) is int
+                                            and persisted_cursor >= 0):
+                                        cached_cursor = persisted_cursor
+                            except Exception as exc:
+                                logger.info(
+                                    "watcher recent command cursor unavailable repo=%s pr=%s reason=%s",
+                                    repo, number, type(exc).__name__,
+                                )
+                                cached_cursor = None
+                            persisted_cursor_by_pr[number] = cached_cursor
+                        persisted_cursor = persisted_cursor_by_pr[number]
+                        if (type(persisted_cursor) is int
+                                and comment_id <= persisted_cursor):
+                            self._pending_baseline_notices.pop(key, None)
+                            if was_known:
+                                self._mark_recent_command_already_processed(
+                                    repo, number, comment_id,
+                                )
+                            else:
+                                self._remember_recent_command_already_processed(
+                                    repo, number, comment_id,
+                                )
+                            continue
+                        # The cursor is the durable primary record. A bound final
+                        # reply may have been confirmed just before a restart but
+                        # its cursor CAS may not have completed; do not revive or
+                        # re-notify that source comment.
+                        if number not in final_reply_comments_by_pr:
+                            try:
+                                reply_comments = await self.proxy.get_issue_comments(
+                                    repo, number,
+                                )
+                            except Exception as exc:
+                                logger.warning(
+                                    "watcher final reply readback failed repo=%s pr=%s comment_id=%s reason=%s",
+                                    repo, number, comment_id,
+                                    _github_failure_reason(exc),
+                                )
+                                reply_comments = None
+                            final_reply_comments_by_pr[number] = (
+                                reply_comments if isinstance(reply_comments, list)
+                                else None
+                            )
+                        reply_comments = final_reply_comments_by_pr[number]
+                        if not isinstance(reply_comments, list):
+                            # Defer this historical candidate until a trusted
+                            # reply snapshot can be read on a later discovery.
+                            continue
+                        if await self._read_final_command_result(
+                                repo, number, comment_id,
+                                comments=reply_comments,
+                        ) is not None:
+                            self._pending_baseline_notices.pop(key, None)
+                            if was_known:
+                                self._mark_recent_command_already_processed(
+                                    repo, number, comment_id,
+                                )
+                            else:
+                                self._remember_recent_command_already_processed(
+                                    repo, number, comment_id,
+                                )
+                            continue
                 key = self._observe_recent_command(repo, number, comment, created_at)
                 if key is None:
                     continue
@@ -3620,23 +3877,30 @@ class GitHubCommandWatcher:
                         # Authorization boundary is not established yet. Keep
                         # the command observed but neither execute nor notify;
                         # discovery retries once the fixed cutoff is published.
-                        logger.info(
-                            "watcher recent command held without authorization cutoff repo=%s pr=%s comment_id=%s; will not execute",
-                            repo, number, comment.get("id"),
-                        )
+                        if not was_known:
+                            logger.info(
+                                "watcher recent command held without authorization cutoff repo=%s pr=%s comment_id=%s; will not execute",
+                                repo, number, comment.get("id"),
+                            )
                         continue
                     # Clearly inside the pre-authorization window: never
                     # execute. Queue its PR so the fixed baseline completes and
                     # the one-time rejection notice can be delivered after it.
-                    self._pending_baseline_notices[key] = None
-                    while len(self._pending_baseline_notices) > RECENT_COMMAND_NOTICE_MAX:
-                        self._pending_baseline_notices.pop(
-                            next(iter(self._pending_baseline_notices)))
-                    logger.info(
-                        "watcher recent command registered for pre-baseline rejection repo=%s pr=%s comment_id=%s created_at=%s cutoff=%s",
-                        repo, number, comment.get("id"), comment.get("created_at"),
-                        cutoff.astimezone(timezone.utc).isoformat(),
-                    )
+                    if key not in self._pending_baseline_notices:
+                        self._pending_baseline_notices[key] = None
+                        while len(self._pending_baseline_notices) > RECENT_COMMAND_NOTICE_MAX:
+                            self._pending_baseline_notices.pop(
+                                next(iter(self._pending_baseline_notices)))
+                        logger.info(
+                            "watcher recent command filtered by baseline cutoff repo=%s pr=%s comment_id=%s created_at=%s cutoff=%s",
+                            repo, number, comment.get("id"), comment.get("created_at"),
+                            cutoff.astimezone(timezone.utc).isoformat(),
+                        )
+                        logger.info(
+                            "watcher recent command registered for pre-baseline rejection repo=%s pr=%s comment_id=%s created_at=%s cutoff=%s",
+                            repo, number, comment.get("id"), comment.get("created_at"),
+                            cutoff.astimezone(timezone.utc).isoformat(),
+                        )
                     if not was_known and (repo, number) not in newly_discovered_prs:
                         self._recent_discovery_stats["newly_discovered_prs"] += 1
                         newly_discovered_prs.add((repo, number))
@@ -3650,11 +3914,6 @@ class GitHubCommandWatcher:
                     continue
                 if not was_known and (is_command or is_review_completion):
                     self._recent_discovery_stats["eligible_commands"] += 1
-                is_new_comment = (
-                    type(previous_comment_id_watermark) is int
-                    and type(comment_id) is int
-                    and comment_id > previous_comment_id_watermark
-                )
                 if (not was_known and is_new_comment and is_command
                         and not is_review_completion):
                     new_developer_command_prs.add((repo, number))
@@ -3693,7 +3952,6 @@ class GitHubCommandWatcher:
         # A source comment can promote one deduplicated PR hint, but cannot
         # create a second queue entry for that PR. Commands outrank repeated
         # review prompts; _process_pr still walks all comments by comment_id.
-        baseline_retry_advanced = False
         for item in new_developer_command_prs:
             baseline_retry_advanced = (
                 self._prioritize_new_external_baseline_retry(
@@ -3703,7 +3961,6 @@ class GitHubCommandWatcher:
         ordered = sorted(
             candidates.items(), key=lambda item: (item[1][0], item[1][1]),
         )
-        queued_priority = False
         for (repo, number), (_rank, _comment_id, source, key) in ordered:
             item = (repo, number)
             was_queued = (
@@ -3718,7 +3975,8 @@ class GitHubCommandWatcher:
                     or previous_source != self._priority_pr_sources.get(item)):
                 queued_priority = True
         if queued_priority or baseline_retry_advanced:
-            self._priority_generation += 1
+            if not priority_generation_advanced:
+                self._priority_generation += 1
             # Wake the serial writer and interrupt its ordinary scan after the
             # currently active PR operation yields. Discovery itself stays read-only.
             self._signal_wakeup()
@@ -7562,7 +7820,8 @@ class GitHubCommandWatcher:
                         repo, pr_number, fresh_comment_obj,
                         created_utc.astimezone(timezone.utc),
                     )
-                    if observed_key is not None:
+                    if (observed_key is not None
+                            and observed_key not in self._pending_baseline_notices):
                         self._pending_baseline_notices[observed_key] = None
                         while (len(self._pending_baseline_notices)
                                > RECENT_COMMAND_NOTICE_MAX):
