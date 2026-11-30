@@ -8,7 +8,8 @@ Markdown-formatted comments.
 Comment protocol (written by agents/pr_review, NOT modified here):
   Marker: ``<!-- pr-review-agent -->``
   Build Result heading: ``## PR Review Agent — Build Result``
-  Test Results heading: ``## PR Review Agent — Test Results``
+  Test Results heading: ``## PR Review Agent — Test Results`` (optional; the
+  current worker protocol does not emit this stage)
   Code Review heading:  ``## PR Review Agent — Code Review``
 
 All parsing is strict and fail-closed.
@@ -243,8 +244,9 @@ class ReviewCommentEvidence:
     code_review_created_at: str = ""
     code_review_comment_updated_at: str = ""
     code_review_text: str = ""
-    # Parsed evidence always supplies these explicitly. Defaults retain the
-    # internal API for callers constructing already validated historical data.
+    # Parsed evidence supplies these explicitly. Defaults retain the object
+    # shape for internal callers; the decision property still validates the
+    # status against its required comment/run bindings.
     test_status: str = "VALID"
     skip_tests_requested: bool = False
     run_binding_valid: bool = True
@@ -253,19 +255,171 @@ class ReviewCommentEvidence:
 
     @property
     def test_results_block_deployment(self) -> bool:
-        """Reject invalid review evidence, not reported project test failures.
+        """Return the single fail-closed decision for optional Test Results.
 
-        Valid failure counts remain evidence for manual review. Deployment
-        success is gated separately by the Controller's Automated Cases.
+        VALID and SKIPPED require their original protocol evidence. The
+        producer's current successful Build + Code Review protocol has no test
+        stage, so NOT_APPLICABLE is accepted only for a complete, current,
+        trusted run with no Test Results or skip-tests claim.
         """
-        return (
-            not self.run_binding_valid
-            or self.test_status not in ("VALID", "SKIPPED")
-            or (self.test_status == "SKIPPED" and not self.skip_tests_requested)
-            or any(isinstance(count, bool) or not isinstance(count, int) or count < 0
-                   for count in (self.test_passed, self.test_failed))
-            or not isinstance(self.test_skipped, bool)
+        counts_valid = all(
+            isinstance(count, int) and not isinstance(count, bool) and count >= 0
+            for count in (self.test_passed, self.test_failed)
         )
+        if (self.run_binding_valid is not True or not counts_valid
+                or not isinstance(self.test_skipped, bool)
+                or not isinstance(self.skip_tests_requested, bool)):
+            return True
+
+        if self.test_status == "VALID":
+            return (
+                self.test_skipped
+                or not self._test_comment_reference_valid(require_comment=True)
+            )
+        if self.test_status == "SKIPPED":
+            return (
+                not self.skip_tests_requested
+                or not self.test_skipped
+                or self.test_passed != 0
+                or self.test_failed != 0
+                or not self._test_comment_reference_valid(require_comment=False)
+            )
+        if self.test_status == "NOT_APPLICABLE":
+            return (
+                self.skip_tests_requested
+                or self.test_skipped
+                or self.test_passed != 0
+                or self.test_failed != 0
+                or self.test_comment_id != 0
+                or bool(self.test_comment_created_at)
+                or bool(self.test_comment_updated_at)
+                or not self._complete_trusted_current_run_without_tests()
+            )
+        return True
+
+    def _test_comment_reference_valid(self, *, require_comment: bool) -> bool:
+        comment_id = self.test_comment_id
+        if isinstance(comment_id, bool) or not isinstance(comment_id, int) or comment_id < 0:
+            return False
+        if comment_id == 0:
+            return (
+                not require_comment
+                and not self.test_comment_created_at
+                and not self.test_comment_updated_at
+            )
+        position = _comment_position({
+            "id": comment_id,
+            "created_at": self.test_comment_created_at,
+            "updated_at": self.test_comment_updated_at,
+        })
+        if (position is None
+                or isinstance(self.build_comment_id, bool)
+                or not isinstance(self.build_comment_id, int)
+                or isinstance(self.code_review_comment_id, bool)
+                or not isinstance(self.code_review_comment_id, int)
+                or not self.build_comment_id < comment_id < self.code_review_comment_id):
+            return False
+        try:
+            build_updated = datetime.fromisoformat(
+                self.build_comment_updated_at.replace("Z", "+00:00"),
+            )
+            test_created = datetime.fromisoformat(
+                self.test_comment_created_at.replace("Z", "+00:00"),
+            )
+            test_updated = datetime.fromisoformat(
+                self.test_comment_updated_at.replace("Z", "+00:00"),
+            )
+            review_created = datetime.fromisoformat(
+                self.code_review_created_at.replace("Z", "+00:00"),
+            )
+        except (TypeError, ValueError):
+            return False
+        timestamps = (build_updated, test_created, test_updated, review_created)
+        if any(value.tzinfo is None or value.utcoffset() is None for value in timestamps):
+            return False
+        return build_updated <= test_created <= test_updated <= review_created
+
+    def _complete_trusted_current_run_without_tests(self) -> bool:
+        if (not isinstance(self.head_sha, str)
+                or not re.fullmatch(r"[0-9a-fA-F]{40}", self.head_sha)
+                or not _same_commit(self.commit_prefix, self.head_sha)
+                or isinstance(self.build_comment_id, bool)
+                or not isinstance(self.build_comment_id, int)
+                or self.build_comment_id <= 0
+                or isinstance(self.code_review_comment_id, bool)
+                or not isinstance(self.code_review_comment_id, int)
+                or self.code_review_comment_id <= self.build_comment_id
+                or not isinstance(self.review_author_id, str)
+                or not self.review_author_id
+                or not isinstance(self.review_author_login, str)
+                or not self.review_author_login
+                or not isinstance(self.code_review_text, str)
+                or not self.code_review_text.strip()
+                or self.code_review_binding not in {
+                    "DIRECT_SHA", "LEGACY_CONTIGUOUS_CHAIN_NO_DIRECT_SHA",
+                }
+                or not isinstance(self.builds, list) or not self.builds
+                or any(not isinstance(build, ReviewBuild) or build.success is not True
+                       for build in self.builds)):
+            return False
+
+        build_keys = {
+            (build.target, build.driver_path, build.variant)
+            for build in self.builds
+        }
+        if len(build_keys) != len(self.builds):
+            return False
+        request = self.request_comment
+        if not isinstance(request, dict):
+            return False
+        request_user = request.get("user")
+        if (request.get("created_at") != request.get("updated_at")
+                or not isinstance(request_user, dict)
+                or isinstance(request_user.get("id"), bool)
+                or not str(request_user.get("id", "")).isdigit()
+                or int(request_user.get("id", 0)) <= 0
+                or not isinstance(request_user.get("login"), str)
+                or not request_user.get("login")):
+            return False
+        request_command = _parse_review_request(
+            str(request.get("body", "") or ""),
+        )
+        if (request_command is None or not request_command.get("valid")
+                or request_command.get("skip_tests")
+                or (request_command.get("expected") is not None
+                    and build_keys != request_command["expected"])):
+            return False
+
+        request_position = _comment_position(request)
+        build_position = _comment_position({
+            "id": self.build_comment_id,
+            "created_at": self.build_comment_created_at,
+            "updated_at": self.build_comment_updated_at,
+        })
+        review_position = _comment_position({
+            "id": self.code_review_comment_id,
+            "created_at": self.code_review_created_at,
+            "updated_at": self.code_review_comment_updated_at,
+        })
+        if (request_position is None or build_position is None
+                or review_position is None
+                or request_position >= build_position
+                or build_position >= review_position):
+            return False
+        try:
+            build_updated = datetime.fromisoformat(
+                self.build_comment_updated_at.replace("Z", "+00:00"),
+            )
+            review_created = datetime.fromisoformat(
+                self.code_review_created_at.replace("Z", "+00:00"),
+            )
+        except (TypeError, ValueError):
+            return False
+        if (build_updated.tzinfo is None or build_updated.utcoffset() is None
+                or review_created.tzinfo is None or review_created.utcoffset() is None
+                or review_created < build_updated):
+            return False
+        return True
 
 
 # ------------------------------------------------------------------
@@ -1073,12 +1227,49 @@ def extract_review_evidence(
     # Lower bound: selected Build Result anchor.updated_at
     anchor_updated = datetime.fromisoformat(anchor.updated_at.replace("Z", "+00:00"))
     test_candidates: list[dict] = []
+    for c in comments:
+        body = str(c.get("body", "") or "")
+        if PR_REVIEW_MARKER not in body or TEST_HEADING not in body:
+            continue
+        user = c.get("user")
+        is_trusted = (
+            isinstance(user, dict)
+            and str(user.get("id", "")) == trusted_author_id
+            and str(user.get("login", "")) == trusted_author_login
+        )
+        if is_trusted:
+            continue
+        position = _comment_position(c)
+        if position is None:
+            run_valid = False
+            continue
+        try:
+            updated = datetime.fromisoformat(
+                str(c.get("updated_at", "")).replace("Z", "+00:00"),
+            )
+        except (TypeError, ValueError):
+            run_valid = False
+            continue
+        if (position[1] > anchor.comment_id
+                or position > anchor_position
+                or (updated.tzinfo is not None and updated.utcoffset() is not None
+                    and updated > anchor_position[0])):
+            run_valid = False
+
     for c in test_comments:
         position = _comment_position(c)
         if position is None:
             return None
         if position[0] < anchor_updated:
-            if position > anchor_position:
+            try:
+                updated = datetime.fromisoformat(
+                    str(c.get("updated_at", "")).replace("Z", "+00:00"),
+                )
+            except (TypeError, ValueError):
+                return None
+            if (position > anchor_position
+                    or updated.tzinfo is None or updated.utcoffset() is None
+                    or updated > anchor_updated):
                 return None  # A result inside an unfinished run is ambiguous.
             continue
         c_body = str(c.get("body", "") or "")
@@ -1218,6 +1409,7 @@ def extract_review_evidence(
         selected_author_login = trusted_author_login  # fallback
 
     evidence = ReviewCommentEvidence(
+        head_sha=head_sha,
         commit_prefix=build_commit,
         review_author_id=trusted_author_id,
         review_author_login=selected_author_login,
@@ -1242,5 +1434,9 @@ def extract_review_evidence(
         code_review_comment_updated_at=code_review_updated,
         code_review_text=cr_text,
     )
+
+    if (evidence.test_status == "MISSING"
+            and evidence._complete_trusted_current_run_without_tests()):
+        evidence.test_status = "NOT_APPLICABLE"
 
     return evidence

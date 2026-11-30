@@ -1019,26 +1019,36 @@ class DeployController:
         """
         if failure_reason is not None:
             failure_reason.clear()
+        evidence = None
 
         def reject(reason: str):
             if failure_reason is not None:
                 failure_reason[:] = [reason]
             if evidence is not None:
                 evidence.run_binding_valid = False
+            logger.warning(
+                "REVIEW_EVIDENCE_REJECTED repo=%s pr=%s head=%s reason=%s",
+                repo, pr_number, head_sha, reason,
+            )
             return evidence
 
         evidence = self._extract_trusted_review_evidence(comments, head_sha=head_sha)
-        if evidence is not None and evidence.test_results_block_deployment:
-            logger.warning("REVIEW_EVIDENCE_BLOCKED TEST_RESULTS_STATE=%s TEST_FAILED=%s REQUEST_RUN_BOUND=%s",
-                           evidence.test_status, evidence.test_failed, evidence.run_binding_valid)
         if evidence is None:
             if failure_reason is not None:
                 failure_reason[:] = ["review_incomplete_or_ambiguous"]
+            logger.warning(
+                "REVIEW_EVIDENCE_REJECTED repo=%s pr=%s head=%s reason=review_incomplete_or_ambiguous",
+                repo, pr_number, head_sha,
+            )
             return None
-        if evidence.request_comment is None or not evidence.run_binding_valid:
-            if failure_reason is not None:
-                failure_reason[:] = ["review_source_or_run_untrusted"]
-            return evidence
+        if not evidence.run_binding_valid:
+            return reject("review_run_binding_untrusted")
+        if evidence.test_results_block_deployment:
+            return reject(
+                f"test_results_block_deployment:{evidence.test_status}"
+            )
+        if evidence.request_comment is None:
+            return reject("review_request_source_missing")
         request = evidence.request_comment
         original_evidence = copy.deepcopy(evidence)
         evidence.run_binding_valid = False
@@ -1509,12 +1519,14 @@ class DeployController:
         evidence = self._extract_trusted_review_evidence(comments, head_sha=expected_head)
         if evidence is None:
             return "latest_review_incomplete_or_ambiguous", None
-        if (not evidence.run_binding_valid
-                or evidence.build_comment_id != latest_anchor.comment_id
+        if not evidence.run_binding_valid:
+            return "review_run_binding_untrusted", None
+        if evidence.test_results_block_deployment:
+            return f"review_test_results_block_deployment:{evidence.test_status}", None
+        if (evidence.build_comment_id != latest_anchor.comment_id
                 or evidence.review_author_id != author_id
                 or evidence.review_author_login != author_login
-                or evidence.commit_prefix != latest_anchor.commit_prefix
-                or evidence.test_results_block_deployment):
+                or evidence.commit_prefix != latest_anchor.commit_prefix):
             return "review_source_or_matrix_untrusted", None
         request_comment = evidence.request_comment
         parsed_request = _parse_review_request(
@@ -1530,9 +1542,6 @@ class DeployController:
                 or not request_position < new_position):
             return "review_request_identity_mismatch", None
 
-        if (not evidence.test_comment_id
-                and not (evidence.skip_tests_requested and evidence.test_skipped)):
-            return "review_test_evidence_incomplete", None
         if (request_comment.get("created_at") != request_comment.get("updated_at")
                 or request_comment.get("id") not in review_comments
                 or not isinstance(request_comment.get("user"), dict)):
@@ -1556,8 +1565,6 @@ class DeployController:
                 evidence.test_comment_id, evidence.test_comment_created_at,
                 evidence.test_comment_updated_at,
             ))
-        elif not (evidence.skip_tests_requested and evidence.test_skipped):
-            return "review_test_evidence_incomplete", None
         for comment_id, created_at, updated_at in immutable_result_sources:
             listed = review_comments.get(comment_id)
             if (not isinstance(listed, dict)
@@ -1715,7 +1722,7 @@ class DeployController:
         )
         if status != "ready" or candidate is None:
             if status not in {"no_new_review_run", "lifecycle_not_safely_recoverable"}:
-                logger.debug(
+                logger.info(
                     "review recovery deferred %s#%s reason=%s",
                     repo, pr_number, status,
                 )
@@ -20086,9 +20093,27 @@ class DeployController:
                     build_infos = []
                 elif latest_anchor.state == "build-succeeded":
                     # Build completed successfully — get full evidence for deploy-ready check
-                    evidence = await self._review_evidence_from_comments(repo, pr_number, current_head, comments)
-                    if evidence is None:
-                        # Build succeeded but Test/Code Review not yet complete
+                    review_failure_reason: list[str] = []
+                    evidence = await self._review_evidence_from_comments(
+                        repo, pr_number, current_head, comments,
+                        failure_reason=review_failure_reason,
+                    )
+                    if (evidence is None or not evidence.run_binding_valid
+                            or evidence.test_results_block_deployment):
+                        if review_failure_reason:
+                            reason = review_failure_reason[0]
+                        elif evidence is not None and evidence.test_results_block_deployment:
+                            reason = "review_test_results_block_deployment"
+                        elif evidence is not None:
+                            reason = "review_run_binding_untrusted"
+                        else:
+                            reason = "review_incomplete_or_ambiguous"
+                        logger.warning(
+                            "REVIEW_RECONCILE_BLOCKED repo=%s pr=%s head=%s reason=%s test_status=%s test_comment_id=%s",
+                            repo, pr_number, current_head, reason,
+                            evidence.test_status if evidence is not None else None,
+                            evidence.test_comment_id if evidence is not None else None,
+                        )
                         desired_status = "reviewing"
                         review_evidence_data = {}
                         build_infos = []
@@ -20101,6 +20126,13 @@ class DeployController:
                             repo, pr_number, current_head, build_infos,
                         ) if resolved_head_ev == current_head else None
                         if resolved_head_ev != current_head or not components:
+                            logger.warning(
+                                "REVIEW_RECONCILE_BLOCKED repo=%s pr=%s head=%s reason=%s",
+                                repo, pr_number, current_head,
+                                "review_head_resolution_failed"
+                                if resolved_head_ev != current_head else
+                                "review_component_snapshot_unavailable",
+                            )
                             desired_status = "review-required"
                             review_evidence_data = {}
                             build_infos = []
@@ -21311,11 +21343,35 @@ class DeployController:
         """
         from .review_comment_parser import ReviewCommentEvidence
         if not isinstance(evidence, ReviewCommentEvidence):
+            logger.warning(
+                "REVIEW_EVIDENCE_HEAD_RESOLUTION_BLOCKED repo=%s pr=%s reason=invalid_evidence_type",
+                repo, pr_number,
+            )
+            return None
+        if not evidence.run_binding_valid:
+            logger.warning(
+                "REVIEW_EVIDENCE_HEAD_RESOLUTION_BLOCKED repo=%s pr=%s reason=review_run_binding_untrusted",
+                repo, pr_number,
+            )
+            return None
+        if evidence.test_results_block_deployment:
+            logger.warning(
+                "REVIEW_EVIDENCE_HEAD_RESOLUTION_BLOCKED repo=%s pr=%s reason=test_results_block_deployment test_status=%s test_comment_id=%s",
+                repo, pr_number, evidence.test_status, evidence.test_comment_id,
+            )
             return None
         if evidence.head_sha and evidence.head_sha != fresh_head:
+            logger.warning(
+                "REVIEW_EVIDENCE_HEAD_RESOLUTION_BLOCKED repo=%s pr=%s reason=evidence_head_mismatch expected=%s actual=%s",
+                repo, pr_number, fresh_head, evidence.head_sha,
+            )
             return None
         builds = self._review_build_infos(repo, evidence)
         if not builds or any(not build.success or not build.deployable for build in builds):
+            logger.warning(
+                "REVIEW_EVIDENCE_HEAD_RESOLUTION_BLOCKED repo=%s pr=%s reason=build_not_deployable",
+                repo, pr_number,
+            )
             return None
         commit_prefix = evidence.commit_prefix
         if not isinstance(commit_prefix, str) or not re.fullmatch(r"[0-9a-f]{7,40}", commit_prefix):
@@ -21494,6 +21550,13 @@ class DeployController:
         validation_context: dict | None = None,
     ) -> bool:
         """Compare a current reply snapshot to the same strict Review proof."""
+        def reject(reason: str) -> bool:
+            logger.info(
+                "REVIEW_SNAPSHOT_REJECTED repo=%s pr=%s head=%s reason=%s",
+                repo, pr_number, head_sha, reason,
+            )
+            return False
+
         persisted = state.get("review_evidence") if isinstance(state, dict) else None
         components = state.get("components") if isinstance(state, dict) else None
         if (not isinstance(state, dict) or state.get("head_sha") != head_sha
@@ -21502,7 +21565,7 @@ class DeployController:
                 or not isinstance(components, list) or not components
                 or not isinstance(pr, dict)
                 or not self._review_recovery_pr_matches(pr, repo, pr_number, head_sha)):
-            return False
+            return reject("persisted_state_head_component_or_pr_mismatch")
         if (not isinstance(validation_context, dict)
                 or validation_context.get("validated") is not True):
             refreshed_context = (
@@ -21519,47 +21582,51 @@ class DeployController:
                 or validation_context.get("pr_number") != pr_number
                 or validation_context.get("head_sha") != head_sha
                 or current_pr_identity != expected_pr_identity):
-            return False
+            return reject("validated_pr_identity_changed")
         if (self._review_evidence_identity(persisted)
                 != validation_context.get("review_evidence_identity")
                 or self._canonical_component_snapshot(components)
                 != validation_context.get("component_snapshot")):
-            return False
+            return reject("persisted_review_or_component_snapshot_changed")
         try:
             if comments is None:
                 comments = await self.proxy.get_issue_comments(repo, pr_number)
             if not isinstance(comments, list):
-                return False
+                return reject("review_comments_unavailable")
             build_comment_id = persisted.get("build_comment_id")
             if (type(build_comment_id) is not int or build_comment_id <= 0
                     or self._has_untrusted_newer_review_comment(comments, build_comment_id)):
-                return False
+                return reject("invalid_build_comment_or_untrusted_newer_review")
             evidence = self._extract_trusted_review_evidence(comments, head_sha=head_sha)
-            if (evidence is None or not evidence.run_binding_valid
-                    or evidence.request_comment is None
-                    or evidence.test_results_block_deployment
-                    or evidence.code_review_binding
-                    != validation_context.get("code_review_binding")):
-                return False
+            if evidence is None:
+                return reject("review_evidence_missing_or_ambiguous")
+            if not evidence.run_binding_valid or evidence.request_comment is None:
+                return reject("review_request_or_run_binding_untrusted")
+            if evidence.test_results_block_deployment:
+                return reject(
+                    f"test_results_block_deployment:{evidence.test_status}"
+                )
+            if evidence.code_review_binding != validation_context.get("code_review_binding"):
+                return reject("code_review_binding_changed")
             current_snapshot = self._review_evidence_snapshot(evidence, head_sha)
             if (self._review_evidence_identity(current_snapshot)
                     != self._review_evidence_identity(persisted)):
-                return False
+                return reject("review_evidence_identity_changed")
             source_comments = validation_context.get("source_comments")
             comments_by_id = {
                 item.get("id"): item for item in comments if isinstance(item, dict)
             }
             if not isinstance(source_comments, dict):
-                return False
+                return reject("source_comment_fingerprints_missing")
             for comment_id_text, expected_fingerprint in source_comments.items():
                 try:
                     comment_id = int(comment_id_text)
                 except (TypeError, ValueError):
-                    return False
+                    return reject("source_comment_id_invalid")
                 comment = comments_by_id.get(comment_id)
                 if (self._review_recovery_comment_fingerprint(comment)
                         != expected_fingerprint):
-                    return False
+                    return reject("source_comment_fingerprint_changed")
             request = evidence.request_comment
             request_user = request.get("user") if isinstance(request, dict) else None
             pr_user = pr.get("user") if isinstance(pr.get("user"), dict) else {}
@@ -21573,7 +21640,7 @@ class DeployController:
                         repo, pr_number, request.get("id"), request,
                         str(request_user.get("id", "")), request_user.get("login", ""),
                     )):
-                return False
+                return reject("review_request_identity_changed")
             if (str(request_user.get("id", "")) != str(pr_user.get("id", ""))
                     or str(request_user.get("login", "")).casefold()
                     != str(pr_user.get("login", "")).casefold()):
@@ -21581,14 +21648,10 @@ class DeployController:
                     repo, request_user["login"],
                 )
                 if not Policy.collaborator_can_approve(permission):
-                    return False
+                    return reject("review_request_authorization_changed")
             return True
         except Exception as exc:
-            logger.info(
-                "current review comment snapshot unavailable %s#%s reason=%s",
-                repo, pr_number, type(exc).__name__,
-            )
-            return False
+            return reject(f"temporary_read_failure:{type(exc).__name__}")
 
     async def _fresh_review_evidence_matches_state(
         self, repo: str, pr_number: int, fresh_head: str,
@@ -21599,33 +21662,42 @@ class DeployController:
         comments: list[dict] | None = None,
     ):
         """Validate PR identity, all Review sources, binding and component matrix."""
+        def reject(reason: str) -> bool:
+            logger.info(
+                "REVIEW_EVIDENCE_REVALIDATION_REJECTED repo=%s pr=%s head=%s reason=%s",
+                repo, pr_number, fresh_head, reason,
+            )
+            return False
+
         try:
             if pr_snapshot is None:
                 pr_snapshot = await self.proxy.get_pr(repo, pr_number)
             if not self._review_recovery_pr_matches(
                 pr_snapshot, repo, pr_number, fresh_head,
             ):
-                return False
+                return reject("pr_identity_or_status_mismatch")
             if comments is None:
                 comments = await self.proxy.get_issue_comments(repo, pr_number)
-        except Exception:
-            return False
+        except Exception as exc:
+            return reject(f"temporary_read_failure:{type(exc).__name__}")
         if not isinstance(comments, list):
-            return False
+            return reject("review_comments_unavailable")
         pr_identity = self._review_validation_pr_identity(pr_snapshot)
         if pr_identity is None:
-            return False
+            return reject("pr_identity_invalid")
         persisted_build_id = persisted_review_evidence.get("build_comment_id")
         if (type(persisted_build_id) is int
                 and self._has_untrusted_newer_review_comment(
                     comments, persisted_build_id,
                 )):
-            return False
+            return reject("untrusted_newer_review_run")
         evidence = self._extract_trusted_review_evidence(comments, head_sha=fresh_head)
-        if (evidence is None or not evidence.run_binding_valid
-                or evidence.request_comment is None
-                or evidence.test_results_block_deployment):
-            return False
+        if evidence is None:
+            return reject("review_evidence_missing_or_ambiguous")
+        if not evidence.run_binding_valid or evidence.request_comment is None:
+            return reject("review_request_or_run_binding_untrusted")
+        if evidence.test_results_block_deployment:
+            return reject(f"test_results_block_deployment:{evidence.test_status}")
         request = evidence.request_comment
         request_user = request.get("user") if isinstance(request, dict) else None
         if (not isinstance(request, dict) or type(request.get("id")) is not int
@@ -21638,7 +21710,7 @@ class DeployController:
                     repo, pr_number, request["id"], request,
                     str(request_user.get("id", "")), request_user["login"],
                 )):
-            return False
+            return reject("review_request_identity_or_scope_mismatch")
         comments_by_id = {
             comment.get("id"): comment for comment in comments
             if isinstance(comment, dict)
@@ -21651,7 +21723,7 @@ class DeployController:
         expected_fingerprints: dict[int, dict] = {}
         for source_id in selected_ids:
             if type(source_id) is not int or source_id <= 0:
-                return False
+                return reject("review_source_comment_id_invalid")
             source = comments_by_id.get(source_id)
             if source_id == request["id"]:
                 source_author_id = str(request_user.get("id", ""))
@@ -21664,10 +21736,10 @@ class DeployController:
                 source_author_id, source_author_login,
                 allow_edited=source_id != request["id"],
             ):
-                return False
+                return reject(f"review_source_comment_scope_mismatch:{source_id}")
             fingerprint = self._review_recovery_comment_fingerprint(source)
             if fingerprint is None:
-                return False
+                return reject(f"review_source_comment_fingerprint_missing:{source_id}")
             source_comments[str(source_id)] = fingerprint
             expected_fingerprints[source_id] = fingerprint
         failure_reason: list[str] = []
@@ -21680,30 +21752,30 @@ class DeployController:
         if (validated is None or not validated.run_binding_valid
                 or validated.head_sha != fresh_head
                 or validated.code_review_binding != evidence.code_review_binding):
-            logger.info(
-                "fresh review run binding unavailable %s#%s reason=%s",
-                repo, pr_number,
-                failure_reason[0] if failure_reason else "review_unconfirmed",
+            return reject(
+                failure_reason[0] if failure_reason else "review_run_binding_unconfirmed"
             )
-            return False
-        fresh_components = await self._build_component_snapshot(
-            repo, pr_number, fresh_head, self._review_build_infos(repo, validated),
-        )
+        try:
+            fresh_components = await self._build_component_snapshot(
+                repo, pr_number, fresh_head, self._review_build_infos(repo, validated),
+            )
+        except Exception as exc:
+            return reject(f"component_snapshot_failure:{type(exc).__name__}")
         if not fresh_components:
-            return False
+            return reject("component_snapshot_unavailable")
         if expected_components is not None:
             # Compare semantic identities so historical digest/runtime bindings
             # survive, while a truncated or duplicated matrix cannot reach POST.
             if sorted(self._component_semantic_key(c) for c in fresh_components) != sorted(
                 self._component_semantic_key(c) for c in expected_components
             ):
-                return False
+                return reject("component_snapshot_changed")
             if any(c.get("resolved_platform") != get_deploy_platform() for c in expected_components):
-                return False
+                return reject("component_platform_mismatch")
         fresh_snapshot = self._review_evidence_snapshot(validated, fresh_head)
         if (self._review_evidence_identity(fresh_snapshot)
                 != self._review_evidence_identity(persisted_review_evidence)):
-            return False
+            return reject("persisted_review_evidence_identity_changed")
         if isinstance(validation_context, dict):
             pr_user = pr_snapshot.get("user", {})
             validation_context.clear()
