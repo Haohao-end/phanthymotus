@@ -37,6 +37,7 @@ DEFAULT_GITHUB_REPOS = (
 # Repository policy files are small control-plane inputs, not arbitrary GitHub
 # blobs. Keep a stricter bound than the general API response limit.
 MAX_REPO_POLICY_FILE_BYTES = 1024 * 1024
+DEFAULT_CONFIG_DIR = "/run/deploy-approval"
 
 
 # Compatibility names for the legacy defaults, not runtime authorization gates.
@@ -95,6 +96,43 @@ def is_evidence_ingress_url(value: str) -> bool:
 _OWNER_RE = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?"
 _REPOSITORY_RE = re.compile(rf"{_OWNER_RE}/[A-Za-z0-9_.-]{{1,100}}")
 _LOGIN_RE = re.compile(rf"{_OWNER_RE}(?:\[bot\])?")
+_MACHINE_ALIAS_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
+
+
+def resolve_config_directory(value: str | None = None) -> str:
+    """Resolve the common protected configuration root.
+
+    The production path remains the default. An override must be an absolute
+    path without traversal components; callers retain their existing
+    descriptor-based file validation after resolving the root.
+    """
+    if value is None:
+        value = os.getenv("DEPLOY_APPROVAL_CONFIG_DIR")
+    if value is None:
+        return DEFAULT_CONFIG_DIR
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("DEPLOY_APPROVAL_CONFIG_DIR must be a non-empty absolute path")
+    expanded = os.path.expanduser(value.strip())
+    root = Path(expanded)
+    if (not root.is_absolute() or ".." in root.parts
+            or any(ord(char) < 32 or ord(char) == 127 for char in expanded)):
+        raise ValueError("DEPLOY_APPROVAL_CONFIG_DIR must be a safe absolute path")
+    return str(root)
+
+
+def _development_settings() -> tuple[str, str, str, str, str]:
+    mode = os.getenv("DEPLOY_APPROVAL_MODE", "production").strip().lower()
+    if mode == "prod":
+        mode = "production"
+    if mode not in {"production", "dev"}:
+        raise ValueError("DEPLOY_APPROVAL_MODE must be production or dev")
+    return (
+        mode,
+        os.getenv("DEPLOY_APPROVAL_DEV_PR", "").strip(),
+        os.getenv("DEPLOY_APPROVAL_DEV_MACHINE", "").strip(),
+        os.getenv("DEPLOY_APPROVAL_DEV_ACTOR", "").strip(),
+        os.getenv("DEPLOY_APPROVAL_DEV_EVIDENCE_URL", "").strip(),
+    )
 
 
 def validate_repository_names(repos: list[str], *, label: str = "GITHUB_REPOS", allow_empty: bool = False) -> list[str]:
@@ -128,6 +166,15 @@ def resolve_authorized_repos(desired: list[str], authorized: list) -> list[str]:
 
 @dataclass
 class Config:
+    config_dir: str = DEFAULT_CONFIG_DIR
+    # Development selectors are an explicit, validated scope declaration;
+    # they do not replace existing GitHub, machine, or reviewer authorization.
+    deploy_approval_mode: str = "production"
+    dev_pr: str = ""
+    dev_machine: str = ""
+    dev_actor: str = ""
+    dev_evidence_url: str = field(default="", repr=False)
+
     host: str = "0.0.0.0"
     port: int = 25001
 
@@ -460,12 +507,23 @@ def _load_test_reviewers(path: str) -> list[str]:
 
 
 def load_config() -> Config:
-    secrets = _load_secrets_config("/run/deploy-approval/secrets.yaml")
-    test_reviewers_file = "/run/deploy-approval/test_reviewers.yaml"
+    config_dir = resolve_config_directory()
+    secrets_file = str(Path(config_dir) / "secrets.yaml")
+    machine_owners_file = str(Path(config_dir) / "machines.yaml")
+    test_reviewers_file = str(Path(config_dir) / "test_reviewers.yaml")
+    feishu_oauth_file = str(Path(config_dir) / "feishu-oauth" / "feishu-oauth.json")
+    secrets = _load_secrets_config(secrets_file)
+    mode, dev_pr, dev_machine, dev_actor, dev_evidence_url = _development_settings()
     cos = secrets.get("cos", {})
     evidence = secrets.get("evidence", {})
     review_trust = secrets.get("review_comment_trust", {})
     cfg = Config(
+        config_dir=config_dir,
+        deploy_approval_mode=mode,
+        dev_pr=dev_pr,
+        dev_machine=dev_machine,
+        dev_actor=dev_actor,
+        dev_evidence_url=dev_evidence_url,
         github_api_url="https://api.github.com",
         github_webhook_secret=os.getenv("GITHUB_WEBHOOK_SECRET", ""),
         webhook_enabled=_env_bool("WEBHOOK_ENABLED", False),
@@ -478,9 +536,9 @@ def load_config() -> Config:
         ),
         review_comment_author_id=review_trust.get("author_id", ""),
         review_comment_author_login=review_trust.get("author_login", ""),
-        feishu_oauth_file="/run/deploy-approval/feishu-oauth/feishu-oauth.json",
-        machine_owners_file="/run/deploy-approval/machines.yaml",
-        secrets_file="/run/deploy-approval/secrets.yaml",
+        feishu_oauth_file=feishu_oauth_file,
+        machine_owners_file=machine_owners_file,
+        secrets_file=secrets_file,
         test_reviewers_file=test_reviewers_file,
         test_reviewers=_load_test_reviewers(test_reviewers_file),
         allow_private_http=False,
@@ -511,6 +569,43 @@ def load_config() -> Config:
 
 
 def validate_config(cfg: Config) -> None:
+    if not isinstance(cfg.config_dir, str) or not cfg.config_dir:
+        raise ValueError("configuration directory is invalid")
+    # Validate direct Config construction as well as environment loading.
+    resolve_config_directory(cfg.config_dir)
+    if cfg.deploy_approval_mode not in {"production", "dev"}:
+        raise ValueError("DEPLOY_APPROVAL_MODE must be production or dev")
+    dev_values = (cfg.dev_pr, cfg.dev_machine, cfg.dev_actor, cfg.dev_evidence_url)
+    if any(not isinstance(value, str) for value in dev_values):
+        raise ValueError("development scope configuration is invalid")
+    if cfg.deploy_approval_mode == "dev":
+        if not cfg.dev_pr.strip() or not cfg.dev_actor.strip():
+            raise ValueError("dev mode requires an explicit test PR and actor")
+        pr_match = re.fullmatch(r"([^#]+)#([1-9][0-9]*)", cfg.dev_pr)
+        if pr_match is None:
+            raise ValueError("DEPLOY_APPROVAL_DEV_PR must be owner/repository#number")
+        dev_repo = validate_repository_names(
+            [pr_match.group(1)], label="DEPLOY_APPROVAL_DEV_PR",
+        )[0]
+        configured_repos = validate_repository_names(cfg.github_repos)
+        if (dev_repo.casefold() not in {repo.casefold() for repo in DEFAULT_GITHUB_REPOS}
+                or dev_repo.casefold() not in {repo.casefold() for repo in configured_repos}):
+            raise ValueError(
+                "DEPLOY_APPROVAL_DEV_PR must select one configured official repository"
+            )
+        if not {repo.casefold() for repo in DEFAULT_GITHUB_REPOS}.issubset(
+                {repo.casefold() for repo in configured_repos}):
+            raise ValueError(
+                "dev mode must retain both official repositories for independent policy refresh"
+            )
+        if cfg.dev_machine and not _MACHINE_ALIAS_RE.fullmatch(cfg.dev_machine):
+            raise ValueError("DEPLOY_APPROVAL_DEV_MACHINE must name one machine alias")
+        if (not _LOGIN_RE.fullmatch(cfg.dev_actor)
+                or cfg.dev_actor.lower().endswith("[bot]")):
+            raise ValueError("DEPLOY_APPROVAL_DEV_ACTOR must be a user login")
+    elif any(value.strip() for value in dev_values):
+        raise ValueError("development scope variables require DEPLOY_APPROVAL_MODE=dev")
+
     for name, lower, upper in (("evidence_max_file_bytes", 1, 512 * 1024 * 1024),
                                ("evidence_max_video_bytes", 1, 512 * 1024 * 1024),
                                ("evidence_part_bytes", 1024 * 1024, 512 * 1024 * 1024),

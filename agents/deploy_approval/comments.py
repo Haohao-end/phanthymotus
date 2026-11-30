@@ -570,6 +570,7 @@ def runtime_image_checks_block(
     machine_groups=None, machine_inventory=None, machine_diagnostics=None,
     machine_context=None, test_only: bool | None = None,
     existing_commands: set[str] | None = None,
+    approval_machine_scope: str | None = None,
 ) -> str:
     """Render verified runtime findings as Next action text, never a new section."""
     if not isinstance(runtime_checks, list) or not runtime_checks:
@@ -582,6 +583,13 @@ def runtime_image_checks_block(
     diagnostics = _machine_diagnostic_rows(machine_diagnostics)
     group_by_alias = {_machine_alias(row).casefold(): row for row in groups
                       if _machine_alias(row)}
+    endpoint_aliases: dict[str, set[str]] = {}
+    for group in groups:
+        alias = _machine_alias(group)
+        if not alias:
+            continue
+        for endpoint in _verified_endpoints_for_machine(group):
+            endpoint_aliases.setdefault(endpoint["ip"], set()).add(alias)
     diagnostic_by_alias = {_machine_alias(row).casefold(): row for row in diagnostics
                            if _machine_alias(row)}
 
@@ -634,6 +642,10 @@ def runtime_image_checks_block(
         return "Agent Core 当前无法读取组件运行状态"
 
     def verified_selectors_for(check, group, component_id):
+        if (isinstance(approval_machine_scope, str)
+                and str(check.get("machine", "") or "").strip()
+                != approval_machine_scope.strip()):
+            return []
         if (not isinstance(group, dict)
                 or group.get("approval_available") is not True
                 or group.get("identity_confirmed") is not True
@@ -662,6 +674,12 @@ def runtime_image_checks_block(
                 selector = ""
             if selector:
                 selected.append(selector)
+        if isinstance(approval_machine_scope, str):
+            machine_alias = str(check.get("machine", "") or "").strip()
+            selected = [
+                ip for ip in selected
+                if endpoint_aliases.get(ip) == {machine_alias}
+            ]
         return sorted(set(selected))
 
     grouped: dict[str, dict] = {}
@@ -1015,6 +1033,7 @@ def update_runtime_image_checks(
     markdown: str, runtime_checks, components, *, lifecycle_status: str = "",
     machine_groups=None, machine_inventory=None, machine_diagnostics=None,
     test_only: bool | None = None,
+    approval_machine_scope: str | None = None,
 ) -> str:
     """Update only the existing Next action while preserving other summary sections."""
     if not isinstance(markdown, str):
@@ -1056,6 +1075,7 @@ def update_runtime_image_checks(
         machine_groups=machine_groups, machine_inventory=machine_inventory,
         machine_diagnostics=machine_diagnostics, machine_context=machine_context,
         test_only=test_only, existing_commands=existing_commands,
+        approval_machine_scope=approval_machine_scope,
     )
     return _replace_runtime_next_action(markdown, block)
 
@@ -1642,6 +1662,7 @@ def deploy_ready(
     review_evidence: dict | None = None,
     machine_groups: list[dict] | None = None,
     components: list[dict] | None = None,
+    approval_machine_scope: str | None = None,
 ) -> str:
     build_rows = builds if isinstance(builds, list) else []
     builds_passed = bool(build_rows) and all(
@@ -1675,6 +1696,10 @@ def deploy_ready(
     full_machine_ids = set()
     group_rows = [group for group in (machine_groups or [])
                   if isinstance(group, dict)]
+    scoped_alias = (
+        approval_machine_scope.strip()
+        if isinstance(approval_machine_scope, str) else None
+    )
     unavailable_machine_lines = _unavailability_lines(group_rows)
     if approval_evidence_ready:
         endpoint_rows = []
@@ -1710,11 +1735,25 @@ def deploy_ready(
                 })
 
         ip_owners = {}
+        ip_aliases = {}
         for row in endpoint_rows:
             ip_owners.setdefault(row["ip"], set()).add(row["physical_id"] or row["alias"])
+            ip_aliases.setdefault(row["ip"], set()).add(row["alias"])
         seen_commands = set()
+        full_machine_aliases = set()
         for row in endpoint_rows:
             if len(ip_owners[row["ip"]]) != 1:
+                continue
+            if (scoped_alias is not None
+                    and ip_aliases.get(row["ip"]) != {row["alias"]}):
+                continue
+            if deployable_ids.issubset(row["component_ids"]):
+                full_machine_aliases.add(row["alias"])
+                if row["physical_id"]:
+                    full_machine_ids.add(row["physical_id"])
+                else:
+                    full_machine_identity_missing = True
+            if scoped_alias is not None and row["alias"] != scoped_alias:
                 continue
             command = f"/approve_deploy machine={row['ip']}"
             if command in seen_commands:
@@ -1726,11 +1765,6 @@ def deploy_ready(
                 + f"\n  负责人：{_owner_label(row['owners'], mention=False)}"
                 + f"\n  兼容组件：{row['component_text']}\n  `{command}`"
             )
-            if deployable_ids.issubset(row["component_ids"]):
-                if row["physical_id"]:
-                    full_machine_ids.add(row["physical_id"])
-                else:
-                    full_machine_identity_missing = True
 
     lines = [
         BOT_MARKER,
@@ -1747,7 +1781,9 @@ def deploy_ready(
         "",
         f"### {NEXT_ACTION_TITLE}",
         "",
-        ("当前提交的代码审核和镜像构建都已完成，可以部署。"
+        (("当前提交的代码审核和镜像构建都已完成；以下机器通过了当前检查，可以审批。"
+          if commands else
+          "当前提交的代码审核和镜像构建已经完成，但没有当前验证可用的机器，暂时不能执行审批。")
          if approval_evidence_ready else
          "当前提交的代码审核或镜像构建还没有完成，现在还不能部署。"),
     ]
@@ -1761,7 +1797,9 @@ def deploy_ready(
             _MACHINE_SELECTOR_NOTE,
         ])
         if (len(full_machine_ids) == 1 and not full_machine_identity_missing
-                and approval_evidence_ready):
+                and approval_evidence_ready
+                and (scoped_alias is None
+                     or full_machine_aliases == {scoped_alias})):
             lines.extend([
                 "",
                 "只有一台机器完整兼容所有组件，也可以直接执行 `/approve_deploy`。",
@@ -1773,11 +1811,13 @@ def deploy_ready(
     elif approval_evidence_ready:
         lines.extend([
             "",
-            ("当前还没有通过机器身份、仓库授权和组件兼容检查的机器，暂时无法部署。"
+            ("当前没有经过身份、仓库授权、组件兼容和 Agent Core 可用性验证的机器，暂时无法部署。"
              if group_rows else
              "本节尚未收到机器验证结果；只执行 PR Summary 中由服务实时验证后列出的 IP 命令。"
              "如果没有已验证命令，当前暂不能部署。"),
             "确认前不要使用 alias、主 IP 或其他未验证地址。",
+            "PR 作者可以选择执行 `/request_deploy`；这是可选步骤，不是审批前置条件。",
+            "可执行 `/deploy_status` 查询最新机器状态。",
         ])
     else:
         lines.extend([
@@ -2452,6 +2492,7 @@ def deploy_requested(
     runtime_checks=None,
     runtime_machine_groups=None,
     mention_owners: bool = False,
+    approval_machine_scope: str | None = None,
 ) -> str:
     """Render a repository-scoped lifecycle with physical and authorized machines."""
     if (not isinstance(display_status, str)
@@ -2463,6 +2504,15 @@ def deploy_requested(
     runtime_group_rows = (
         _record_rows(runtime_machine_groups)
         if runtime_machine_groups is not None else group_rows
+    )
+    scoped_alias = (
+        approval_machine_scope.strip()
+        if isinstance(approval_machine_scope, str) else None
+    )
+    command_machine_groups = (
+        group_rows if scoped_alias is None else [
+            group for group in group_rows if _machine_alias(group) == scoped_alias
+        ]
     )
     runtime_rows = _record_rows(runtime_checks, ("checks", "runtime_checks", "items"))
     components = components if isinstance(components, list) else []
@@ -2507,10 +2557,12 @@ def deploy_requested(
                 "physical_id": physical_id,
             })
     ip_owners = {}
+    ip_aliases = {}
     for state in compatible_states:
         ip_owners.setdefault(state["ip"], set()).add(
             state["physical_id"] or state["alias"].casefold(),
         )
+        ip_aliases.setdefault(state["ip"], set()).add(state["alias"])
     compatible_states = [
         state for state in compatible_states
         if len(ip_owners.get(state["ip"], set())) == 1
@@ -2549,7 +2601,7 @@ def deploy_requested(
     if display_status == "deploying":
         lines.extend(_deploying_next_action(
             deployments, components, attempt,
-            machine_groups=machine_groups,
+            machine_groups=command_machine_groups,
             outcome_uncertain=(
                 isinstance(attempt, dict)
                 and str(attempt.get("phase", "")).casefold() == "uncertain"
@@ -2566,6 +2618,10 @@ def deploy_requested(
         pending_lines = []
         for state in compatible_states:
             alias = state["alias"]
+            if (scoped_alias is not None
+                    and (alias != scoped_alias
+                         or ip_aliases.get(state["ip"]) != {alias})):
+                continue
             selector = _canonical_ip(state["ip"])
             if not selector:
                 continue
@@ -2647,6 +2703,7 @@ def deploy_requested(
         machine_groups=runtime_group_rows, machine_inventory=inventory_rows,
         machine_diagnostics=diagnostic_rows,
         existing_commands=seen_commands,
+        approval_machine_scope=approval_machine_scope,
     )
     if runtime_action:
         lines.extend(["", runtime_action])
@@ -2898,6 +2955,7 @@ def uncertain_comment(
 
 def _status_next_action(
     status: str, deployments, components, machine_groups, attempt,
+    approval_machine_scope: str | None = None,
 ) -> list[str]:
     """Render only actions valid for the supplied trusted lifecycle status."""
     if status == "review-required":
@@ -2926,16 +2984,47 @@ def _status_next_action(
                 if isinstance(component_id, str) and component_id
             }
             component_ids -= deployed_ids
-        rows = _verified_approval_rows(machine_groups, component_ids)
+        all_rows = _verified_approval_rows(machine_groups, component_ids)
+        scoped_alias = (
+            approval_machine_scope.strip()
+            if isinstance(approval_machine_scope, str) else None
+        )
+        aliases_by_ip: dict[str, set[str]] = {}
+        for row in all_rows:
+            aliases_by_ip.setdefault(row["ip"], set()).add(row["alias"])
+        rows = [
+            row for row in all_rows
+            if scoped_alias is None
+            or (row["alias"] == scoped_alias
+                and aliases_by_ip.get(row["ip"]) == {scoped_alias})
+        ]
         if status == "deploy-ready":
-            lines = ["当前提交的代码审核和镜像构建都已完成，可以部署。"]
-            lines.append("`/request_deploy` 是可选步骤，可以直接执行下列已验证 IP 命令：")
+            lines = [
+                ("当前提交的代码审核和镜像构建都已完成；以下地址通过当前验证，可以审批。"
+                 if rows else
+                 "当前提交的代码审核和镜像构建已完成，但没有当前验证可用的审批地址，暂时不能审批。")
+            ]
+            lines.append(
+                "`/request_deploy` 是可选步骤，不是审批前置条件；可以直接执行下方已验证 IP 命令。"
+                if rows else
+                "PR 作者可以选择执行 `/request_deploy`；这是可选步骤，不是审批前置条件。"
+            )
             mention_owners = False
         else:
-            lines = ["部署申请已经提交，现在等待对应机器负责人审批。"]
+            lines = [
+                ("部署申请已经提交，现在等待对应机器负责人审批。"
+                 if rows else
+                 "部署申请已经提交，但当前没有经过验证可用的审批地址；不要重复申请。")
+            ]
             mention_owners = False
         full_machine_ids = set()
         full_identity_missing = False
+        full_machine_aliases = {
+            row["alias"] for row in all_rows
+            if component_ids and component_ids.issubset(row["component_ids"])
+            and (scoped_alias is None
+                 or aliases_by_ip.get(row["ip"]) == {row["alias"]})
+        }
         seen = set()
         for row in rows:
             command = f"/approve_deploy machine={row['ip']}"
@@ -2973,15 +3062,25 @@ def _status_next_action(
                 "暂时没有可执行的审批命令。",
             ])
             lines.extend(_unavailability_lines(machine_groups))
+            lines.append("可执行 `/deploy_status` 查询最新机器状态。")
         elif status == "deploy-requested":
             lines.extend(["", "审批完成后等待 Summary 更新；不要重复审批。"])
         if (status == "deploy-ready" and len(full_machine_ids) == 1
-                and not full_identity_missing):
+                and not full_identity_missing
+                and (scoped_alias is None
+                     or full_machine_aliases == {scoped_alias})):
             lines.extend(["", "只有一台机器完整兼容所有待部署组件，也可以直接执行 `/approve_deploy`。"])
         return lines
     if status == "deploying":
+        command_groups = machine_groups
+        if isinstance(approval_machine_scope, str):
+            scoped_alias = approval_machine_scope.strip()
+            command_groups = [
+                group for group in machine_groups
+                if isinstance(group, dict) and _machine_alias(group) == scoped_alias
+            ] if isinstance(machine_groups, list) else []
         return _deploying_next_action(
-            deployments, components, attempt, machine_groups=machine_groups,
+            deployments, components, attempt, machine_groups=command_groups,
         )
     if status == "testing":
         return [
@@ -3014,6 +3113,7 @@ def deploy_status_comment(
     last_lifecycle_event: str = "",
     machine_groups: list[dict] | None = None,
     attempt: dict | None = None,
+    approval_machine_scope: str | None = None,
 ) -> str:
     lines = [
         BOT_MARKER,
@@ -3030,7 +3130,10 @@ def deploy_status_comment(
         "",
         f"### {NEXT_ACTION_TITLE}",
         "",
-        *_status_next_action(status, deployments, components, machine_groups, attempt),
+        *_status_next_action(
+            status, deployments, components, machine_groups, attempt,
+            approval_machine_scope=approval_machine_scope,
+        ),
         "",
         "### 部署进度",
         "",

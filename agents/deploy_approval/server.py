@@ -7,16 +7,25 @@ Single writer: only GitHubCommandWatcher mutates deploy state.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
+import re
 import time
 from contextlib import asynccontextmanager
 
 import uvicorn
 from fastapi import FastAPI
+from fastapi.responses import JSONResponse
 
 from .config import Config, DEFAULT_GITHUB_REPOS, load_config, validate_repository_names
-from .github_state_proxy import _ALLOWED_STATUS_LABELS
+from .github_state_proxy import (
+    HISTORY_ARCHIVE_MARKER_PREFIX,
+    HIDDEN_STATE_MARKER,
+    _ALLOWED_STATUS_LABELS,
+)
 from .github_client import GitHubClient
+from .github_client import GitHubError
 from agents import github_app_auth
 from .github_state_proxy import GitHubStateProxy
 from .github_command_watcher import GitHubCommandWatcher
@@ -53,6 +62,382 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
 logger = logging.getLogger(__name__)
+
+
+_DEV_PR_SCOPE_RE = re.compile(r"^([^/#]+/[^#]+)#([1-9][0-9]*)$")
+_DEV_MENTION_RE = re.compile(r"(?<![A-Za-z0-9_.+-])@([A-Za-z0-9][A-Za-z0-9_-]{0,38})(?!:)")
+_TEST_ONLY_RE = re.compile(r"\bTEST[ -]ONLY\b", re.IGNORECASE)
+
+
+def _development_scope(config) -> tuple[str, int] | None:
+    if getattr(config, "deploy_approval_mode", "production") != "dev":
+        return None
+    value = getattr(config, "dev_pr", "")
+    match = _DEV_PR_SCOPE_RE.fullmatch(value) if isinstance(value, str) else None
+    if match is None:
+        raise ValueError("dev mode requires a valid owner/repository#number scope")
+    return match.group(1).casefold(), int(match.group(2))
+
+
+def _within_development_scope(config, repo: str, pr_number: int) -> bool:
+    scope = _development_scope(config)
+    return scope is None or (scope[0] == repo.casefold() and scope[1] == pr_number)
+
+
+def _install_dev_pr_read_scope(github: GitHubClient, config) -> None:
+    """Keep the local dev Watcher and its reads on the one configured test PR."""
+    if getattr(config, "deploy_approval_mode", "production") != "dev":
+        return
+    target_repo, target_pr = _development_scope(config)
+    original_get_pr = github.get_pr
+    original_get_comments = github.get_issue_comments
+    original_get_labels = github.get_issue_labels
+
+    def require_scope(repo: str, pr_number: int) -> None:
+        if not _within_development_scope(config, repo, pr_number):
+            raise GitHubError("PR is outside the configured local development scope")
+
+    async def scoped_get_pr(repo: str, pr_number: int):
+        require_scope(repo, pr_number)
+        return await original_get_pr(repo, pr_number)
+
+    async def scoped_get_comments(repo: str, pr_number: int):
+        require_scope(repo, pr_number)
+        return await original_get_comments(repo, pr_number)
+
+    async def scoped_get_labels(repo: str, issue_number: int):
+        require_scope(repo, issue_number)
+        return await original_get_labels(repo, issue_number)
+
+    async def scoped_list_open_prs(repo: str):
+        if not isinstance(repo, str) or repo.casefold() != target_repo:
+            return []
+        pr = await scoped_get_pr(target_repo, target_pr)
+        if (not isinstance(pr, dict) or pr.get("state") != "open"
+                or pr.get("merged") is not False):
+            return []
+        return [pr]
+
+    async def scoped_list_recent_comments(repo: str, *, limit: int = 100):
+        # Repo-wide comment discovery would reveal out-of-scope PRs. The normal
+        # scan reads the one permitted PR's complete comment history instead.
+        return []
+
+    github.get_pr = scoped_get_pr
+    github.get_issue_comments = scoped_get_comments
+    github.get_issue_labels = scoped_get_labels
+    github.list_open_prs = scoped_list_open_prs
+    github.list_recent_issue_comments = scoped_list_recent_comments
+
+
+def _is_test_only_pr(pr: dict) -> bool:
+    labels = pr.get("labels") if isinstance(pr, dict) else None
+    if any(
+        isinstance(label, dict) and isinstance(label.get("name"), str)
+        and _TEST_ONLY_RE.search(label["name"])
+        for label in (labels if isinstance(labels, list) else [])
+    ):
+        return True
+    return bool(_TEST_ONLY_RE.search(" ".join(
+        str(pr.get(key, "") or "") for key in ("title", "body")
+    )))
+
+
+def _sanitize_visible_notification(body: str, actor: str) -> str:
+    """Restrict @mentions in visible prose without editing protocol data."""
+    if not isinstance(body, str):
+        return body
+    # Historical archive comments preserve captured user content verbatim.
+    if HISTORY_ARCHIVE_MARKER_PREFIX in body:
+        return body
+    evidence_marker = "<!-- deploy-approval-evidence:v1"
+    protocol_marker = evidence_marker if evidence_marker in body else HIDDEN_STATE_MARKER
+    visible, marker, hidden = body.partition(protocol_marker)
+    if not marker and visible.lstrip().startswith(("{", "[")):
+        return body
+    def sanitize_prose(text: str) -> str:
+        pieces = []
+        position = 0
+        for match in re.finditer(r"https?://[^\s)\]>]+|<!--.*?-->", text, re.IGNORECASE | re.DOTALL):
+            pieces.append(_DEV_MENTION_RE.sub(
+                lambda mention: mention.group(0)
+                if mention.group(1).casefold() == actor
+                else mention.group(1),
+                text[position:match.start()],
+            ))
+            pieces.append(match.group(0))
+            position = match.end()
+        pieces.append(_DEV_MENTION_RE.sub(
+            lambda mention: mention.group(0)
+            if mention.group(1).casefold() == actor
+            else mention.group(1),
+            text[position:],
+        ))
+        return "".join(pieces)
+
+    lines = visible.splitlines(keepends=True)
+    result = []
+    in_fence = False
+    for line in lines:
+        if line.lstrip().startswith("```"):
+            in_fence = not in_fence
+            result.append(line)
+        elif in_fence:
+            result.append(line)
+        else:
+            result.append(sanitize_prose(line))
+    safe_visible = "".join(result)
+    return safe_visible + (marker + hidden if marker else "")
+
+
+def _install_dev_write_guards(
+    github: GitHubClient, config, proxy: GitHubStateProxy,
+) -> None:
+    """Constrain dev GitHub writes to the configured TEST ONLY PR."""
+    if getattr(config, "deploy_approval_mode", "production") != "dev":
+        return
+    target_repo, target_pr = _development_scope(config)
+    actor = str(getattr(config, "dev_actor", "") or "").casefold()
+    original_post = github.post_issue_comment
+    original_update = github.update_comment
+    original_get_comment = github.get_comment
+    original_add_label = github.add_issue_label
+    original_remove_label = github.remove_issue_label
+    original_get_git_ref = github.get_git_ref
+    original_get_git_commit = github.get_git_commit
+    original_create_blob = github.create_git_blob
+    original_create_tree = github.create_git_tree
+    original_create_commit = github.create_git_commit
+    original_create_ref = github.create_git_ref
+    original_update_ref = github.update_git_ref
+    evidence_ref = f"notes/deploy-approval-evidence-v1/pr-{target_pr}"
+    evidence_blobs: set[str] = set()
+    evidence_blob_paths: dict[str, str] = {}
+    evidence_trees: set[str] = set()
+    evidence_commits: set[str] = set()
+    evidence_commit_parents: dict[str, tuple[str, ...]] = {}
+    evidence_base_commits: set[str] = set()
+    evidence_base_trees: set[str] = set()
+    latest_evidence_base_commit: str | None = None
+    latest_evidence_base_tree: str | None = None
+
+    async def scoped_evidence_document(repo: str, content: str) -> bool:
+        if not isinstance(repo, str) or repo.casefold() != target_repo:
+            return False
+        try:
+            document = json.loads(content)
+        except (TypeError, ValueError):
+            return False
+        if not isinstance(document, dict):
+            return False
+        if document.get("version") == 1:
+            evidence = document
+            kind, key, data = (
+                evidence.get("kind"), evidence.get("key"), evidence.get("data"),
+            )
+            if (not isinstance(evidence.get("repo"), str)
+                    or evidence["repo"].casefold() != target_repo
+                    or evidence.get("pr_number") != target_pr
+                    or not isinstance(evidence.get("sha256"), str)):
+                return False
+        else:
+            kind, key, data = (
+                document.get("kind"), document.get("key"), document.get("data"),
+            )
+        if (kind not in {"round", "operation", "attachment"}
+                or not isinstance(key, str) or not key
+                or not isinstance(data, dict)
+                or not isinstance(data.get("repo"), str)
+                or data["repo"].casefold() != target_repo
+                or type(data.get("pr_number")) is not int
+                or data.get("pr_number") != target_pr):
+            return False
+        head = data.get("head_sha")
+        round_id = data.get("round_id")
+        if (not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}", head)
+                or not isinstance(round_id, str)
+                or not re.fullmatch(re.escape(head) + r"-[0-9]+", round_id)):
+            return False
+        if document.get("version") == 1:
+            try:
+                digest = hashlib.sha256(
+                    proxy._canonical_evidence_data(data),
+                ).hexdigest()
+            except (TypeError, ValueError, UnicodeEncodeError):
+                return False
+            if (document.get("head_sha") != head
+                    or document.get("round_id") != round_id
+                    or document.get("sha256") != digest):
+                return False
+        try:
+            pr = await github.get_pr(repo, target_pr)
+            if (not isinstance(pr, dict) or pr.get("state") not in {"open", "closed"}
+                    or pr.get("merged") is not False or pr.get("draft") is not False):
+                return False
+            if kind == "round":
+                # Immutable round snapshots are archival and may describe a
+                # previous HEAD; GitHubStateProxy validates the same PR scope.
+                return True
+            if (pr.get("head") or {}).get("sha") != head:
+                return False
+            state = await proxy.read_hidden_state(repo, target_pr)
+            from .evidence_models import round_id_for_state
+            return bool(
+                isinstance(state, dict) and state.get("head_sha") == head
+                and round_id_for_state(state) == round_id
+            )
+        except Exception:
+            return False
+
+    async def scoped_create_blob(repo: str, content: str):
+        if not await scoped_evidence_document(repo, content):
+            raise GitHubError("dev mode Git Notes write is not bound to the current test PR round")
+        document = json.loads(content)
+        evidence = document
+        result = await original_create_blob(repo, content)
+        sha = result.get("sha") if isinstance(result, dict) else None
+        if isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha):
+            evidence_blobs.add(sha)
+            target_raw = proxy._canonical_evidence_data({
+                "kind": evidence.get("kind"),
+                "key": evidence.get("key"),
+                "data": evidence.get("data"),
+            })
+            evidence_blob_paths[sha] = hashlib.sha1(
+                b"blob " + str(len(target_raw)).encode("ascii") + b"\0" + target_raw
+            ).hexdigest()
+        else:
+            raise GitHubError("dev mode Git Notes blob identity was not confirmed")
+        return result
+
+    async def scoped_get_git_ref(repo: str, ref: str):
+        nonlocal latest_evidence_base_commit
+        result = await original_get_git_ref(repo, ref)
+        if repo.casefold() == target_repo and ref == evidence_ref:
+            target = result.get("object") if isinstance(result, dict) else None
+            sha = target.get("sha") if isinstance(target, dict) else None
+            if isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha):
+                evidence_base_commits.add(sha)
+                latest_evidence_base_commit = sha
+        return result
+
+    async def scoped_get_git_commit(repo: str, sha: str):
+        nonlocal latest_evidence_base_tree
+        result = await original_get_git_commit(repo, sha)
+        if repo.casefold() == target_repo and sha in evidence_base_commits:
+            tree = result.get("tree") if isinstance(result, dict) else None
+            tree_sha = tree.get("sha") if isinstance(tree, dict) else None
+            if isinstance(tree_sha, str) and re.fullmatch(r"[0-9a-f]{40}", tree_sha):
+                evidence_base_trees.add(tree_sha)
+                if sha == latest_evidence_base_commit:
+                    latest_evidence_base_tree = tree_sha
+        return result
+
+    async def scoped_create_tree(repo: str, tree: list[dict], *, base_tree: str | None = None):
+        allowed = (
+            repo.casefold() == target_repo and isinstance(tree, list) and len(tree) == 1
+            and isinstance(tree[0], dict)
+            and tree[0].get("type") == "blob" and tree[0].get("mode") == "100644"
+            and isinstance(tree[0].get("path"), str)
+            and re.fullmatch(r"[0-9a-f]{40}", tree[0]["path"])
+            and tree[0].get("sha") in evidence_blobs
+            and evidence_blob_paths.get(tree[0].get("sha")) == tree[0].get("path")
+            and (
+                base_tree == latest_evidence_base_tree
+                if latest_evidence_base_commit is not None
+                else base_tree is None
+            )
+        )
+        if not allowed:
+            raise GitHubError("dev mode Git Notes tree write is outside the test PR evidence ref")
+        result = await original_create_tree(repo, tree, base_tree=base_tree)
+        sha = result.get("sha") if isinstance(result, dict) else None
+        if isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha):
+            evidence_trees.add(sha)
+        else:
+            raise GitHubError("dev mode Git Notes tree identity was not confirmed")
+        return result
+
+    async def scoped_create_commit(repo: str, message: str, tree: str, parents: list[str]):
+        allowed = (
+            repo.casefold() == target_repo
+            and message == "Store Deploy Approval evidence record"
+            and tree in evidence_trees and isinstance(parents, list)
+            and (parents == [] or len(parents) == 1 and parents[0] in evidence_base_commits)
+        )
+        if not allowed:
+            raise GitHubError("dev mode Git Notes commit is outside the test PR evidence ref")
+        result = await original_create_commit(repo, message, tree, parents)
+        sha = result.get("sha") if isinstance(result, dict) else None
+        if isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha):
+            evidence_commits.add(sha)
+            evidence_commit_parents[sha] = tuple(parents)
+        else:
+            raise GitHubError("dev mode Git Notes commit identity was not confirmed")
+        return result
+
+    def _check_evidence_ref_write(repo: str, ref: str, sha: str) -> None:
+        if (repo.casefold() != target_repo or ref != evidence_ref
+                or sha not in evidence_commits
+                or evidence_commit_parents.get(sha) != (
+                    (latest_evidence_base_commit,)
+                    if latest_evidence_base_commit is not None else ()
+                )):
+            raise GitHubError("dev mode ref write is outside the test PR evidence ref")
+
+    async def scoped_create_ref(repo: str, ref: str, sha: str):
+        _check_evidence_ref_write(repo, ref, sha)
+        return await original_create_ref(repo, ref, sha)
+
+    async def scoped_update_ref(repo: str, ref: str, sha: str):
+        _check_evidence_ref_write(repo, ref, sha)
+        return await original_update_ref(repo, ref, sha)
+
+    async def scoped_post(repo: str, pr_number: int, body: str):
+        if not _within_development_scope(config, repo, pr_number):
+            raise GitHubError("dev mode write rejected outside the configured test PR")
+        return await original_post(
+            repo, pr_number, _sanitize_visible_notification(body, actor),
+        )
+
+    async def scoped_update(repo: str, comment_id: int, body: str):
+        if repo.casefold() != target_repo.casefold():
+            raise GitHubError("dev mode update rejected outside the configured test PR")
+        comment = await original_get_comment(repo, comment_id)
+        issue_url = comment.get("issue_url") if isinstance(comment, dict) else None
+        expected = f"{config.github_api_url.rstrip('/')}/repos/{target_repo}/issues/{target_pr}"
+        if (not isinstance(issue_url, str) or issue_url.rstrip("/").casefold()
+                != expected.casefold()):
+            raise GitHubError("dev mode update rejected outside the configured test PR")
+        return await original_update(
+            repo, comment_id, _sanitize_visible_notification(body, actor),
+        )
+
+    async def scoped_add_label(repo: str, pr_number: int, label: str):
+        if not _within_development_scope(config, repo, pr_number):
+            raise GitHubError("dev mode label write rejected outside the configured test PR")
+        return await original_add_label(repo, pr_number, label)
+
+    async def scoped_remove_label(repo: str, pr_number: int, label: str):
+        if not _within_development_scope(config, repo, pr_number):
+            raise GitHubError("dev mode label write rejected outside the configured test PR")
+        return await original_remove_label(repo, pr_number, label)
+
+    async def blocked_repository_write(*_args, **_kwargs):
+        raise GitHubError("repository-wide GitHub writes are disabled in dev mode")
+
+    github.post_issue_comment = scoped_post
+    github.update_comment = scoped_update
+    github.add_issue_label = scoped_add_label
+    github.remove_issue_label = scoped_remove_label
+    github.create_repository_label = blocked_repository_write
+    github.get_git_ref = scoped_get_git_ref
+    github.get_git_commit = scoped_get_git_commit
+    github.create_git_blob = scoped_create_blob
+    github.create_git_tree = scoped_create_tree
+    github.create_git_commit = scoped_create_commit
+    github.create_git_ref = scoped_create_ref
+    github.update_git_ref = scoped_update_ref
 
 
 _STATUS_LABEL_SPECS = (
@@ -326,6 +711,27 @@ def create_app(config: Config | None = None):
     """
     config = config or load_config()
     config.github_repos = validate_repository_names(config.github_repos)
+    development_scope = _development_scope(config)
+    if development_scope is not None:
+        target_repo, _target_pr = development_scope
+        if target_repo not in config.github_repos:
+            raise ValueError("dev test PR repository is not in the configured GitHub allowlist")
+        if str(getattr(config, "dev_actor", "")).casefold() != "haohao-end":
+            raise ValueError("dev mode actor must be Haohao-end")
+        if not str(getattr(config, "dev_machine", "") or "").strip():
+            raise ValueError("dev mode requires a machine selected from current authorized policy")
+        # Keep production configuration validation and independent policy
+        # refresh for both official repositories, but let the Watcher poll
+        # only the one explicitly selected TEST ONLY PR repository. Its
+        # authorization refresh intersects this runtime allowlist and must not
+        # expand local development to other installed repositories.
+        config.github_repos = [target_repo]
+        config.host = "127.0.0.1"
+        config.port = 25011
+        config.webhook_enabled = False
+        config.evidence_public_base_url = str(
+            getattr(config, "dev_evidence_url", "") or "",
+        ).rstrip("/")
     policy = Policy(config)
     feishu_source = FeishuMachineSource(config)
     policy.set_feishu_machine_source(feishu_source)
@@ -341,11 +747,12 @@ def create_app(config: Config | None = None):
         config,
         token_provider=github_auth.get_installation_token,
     )
-
+    _install_dev_pr_read_scope(github, config)
     # GitHubStateProxy receives github_app_id for lazy provenance check
     proxy = GitHubStateProxy(
         config, github, github_app_id=github_auth.app_id,
     )
+    _install_dev_write_guards(github, config, proxy)
 
     controller = DeployController(
         config, proxy, policy, github,
@@ -383,7 +790,10 @@ def create_app(config: Config | None = None):
     async def lifespan(app: FastAPI):
         # Resolve ACTIVE_REPOS at startup (fresh from installation) — must be inside
         # lifespan so we can properly await the async function.
-        desired_repos = list(config.github_repos)
+        desired_repos = (
+            [development_scope[0]]
+            if development_scope is not None else list(config.github_repos)
+        )
         config.auth_valid = False
         config.active_repos = []
         config.policy_active_repos = []
@@ -408,18 +818,71 @@ def create_app(config: Config | None = None):
             # _resolve_active_repos stores the formal-policy intersection from
             # that same complete Installation snapshot in policy_active_repos.
             config.auth_valid = True
-            # The watcher retains the existing independent 30-minute policy refresh.
+            if development_scope is not None:
+                repo, pr_number = development_scope
+                if repo not in active_repos:
+                    raise RuntimeError("GitHub App installation is not authorized for the configured test PR")
+                test_pr = await github.get_pr(repo, pr_number)
+                author = test_pr.get("user") if isinstance(test_pr, dict) else None
+                author_login = author.get("login") if isinstance(author, dict) else None
+                author_id = author.get("id") if isinstance(author, dict) else None
+                if (not _is_test_only_pr(test_pr)
+                        or test_pr.get("state") != "open"
+                        or test_pr.get("merged") is not False
+                        or test_pr.get("draft") is True
+                        or not isinstance(author_login, str)
+                        or author_login.casefold() != str(config.dev_actor).casefold()
+                        or isinstance(author_id, bool)
+                        or not isinstance(author_id, int)
+                        or author_id <= 0):
+                    raise RuntimeError(
+                        "configured TEST ONLY PR is not open, unmerged, explicitly marked, "
+                        "and authored by the configured test account"
+                    )
+                # Keep both official repository policy snapshots independent
+                # during takeover; a transient failure in the other family
+                # must not make the selected repository use stale cross-repo
+                # policy.
+                for policy_repo in tuple(config.policy_active_repos):
+                    try:
+                        await policy.refresh_if_due(policy_repo, github)
+                    except Exception as exc:
+                        if policy_repo == repo:
+                            raise RuntimeError(
+                                "current test repository policy could not be refreshed: "
+                                f"{type(exc).__name__}"
+                            ) from exc
+                        logger.warning(
+                            "other official repository policy refresh failed repo=%s reason=%s",
+                            policy_repo, type(exc).__name__,
+                        )
+                policy_status = policy.repo_policy_status(repo)
+                if (not isinstance(policy_status, dict)
+                        or policy_status.get("authorized") is not True
+                        or policy_status.get("machines_yaml_status") != "valid"
+                        or policy_status.get("test_reviewers_yaml_status") != "valid"
+                        or policy.get_machine(config.dev_machine, repo=repo) is None):
+                    raise RuntimeError(
+                        "configured test machine is not present in the currently valid repository policy"
+                    )
+                # Pin command authorization to the GitHub numeric identity
+                # verified from this live PR. Login matching alone can be
+                # ambiguous after account renames or identity reuse.
+                config.dev_actor_id = str(author_id)
+            # The watcher retains the existing independent 30-minute policy
+            # refresh for each installation-authorized official repository.
             policy_repos.extend(config.policy_active_repos)
             watcher.mark_repos_pending_baseline(active_repos)
-            try:
-                await _bootstrap_status_labels(github, repos=active_repos)
-            except Exception as exc:
-                logger.warning(
-                    "label bootstrap failed "
-                    "(best-effort); watcher starting "
-                    "without label projection: %s",
-                    type(exc).__name__,
-                )
+            if development_scope is None:
+                try:
+                    await _bootstrap_status_labels(github, repos=active_repos)
+                except Exception as exc:
+                    logger.warning(
+                        "label bootstrap failed "
+                        "(best-effort); watcher starting "
+                        "without label projection: %s",
+                        type(exc).__name__,
+                    )
             watcher.start()
             yield
         finally:
@@ -446,6 +909,170 @@ def create_app(config: Config | None = None):
     @app.get("/healthz")
     async def healthz():
         return {"status": "ok", "service": "deploy-approval"}
+
+    @app.get("/readyz")
+    async def readyz():
+        """Report service dependencies separately from the PR's business stage."""
+        checks: dict[str, dict] = {}
+
+        def record(
+            name: str, ok: bool, reason: str = "", *, blocking: bool = True,
+        ) -> None:
+            checks[name] = {
+                "ok": bool(ok), "reason": reason, "blocking": bool(blocking),
+            }
+
+        if development_scope is None:
+            active = bool(config.auth_valid and config.active_repos)
+            record("github_installation", active,
+                   "active installation repositories resolved" if active else "installation authorization is not ready")
+            record("single_writer", watcher._task is not None and not watcher._task.done(),
+                   "serial Watcher running" if watcher._task is not None and not watcher._task.done() else "Watcher is not running")
+            ready = all(
+                item["ok"] for item in checks.values() if item["blocking"]
+            )
+            return JSONResponse(
+                {"status": "ready" if ready else "not_ready", "checks": checks},
+                status_code=200 if ready else 503,
+            )
+
+        repo, pr_number = development_scope
+        record(
+            "dev_scope",
+            repo in config.github_repos
+            and config.active_repos == [repo]
+            and str(getattr(config, "dev_actor", "")).casefold() == "haohao-end",
+            "one official test PR, one repository, actor Haohao-end",
+        )
+        active = (
+            config.auth_valid is True
+            and config.active_repos == [repo]
+            and repo in config.github_repos
+        )
+        record("github_installation", active,
+               "installation authorization resolved for the configured repository" if active else "test repository is not installation-authorized")
+        running = watcher._task is not None and not watcher._task.done()
+        record("single_writer", running,
+               "one serial local Watcher running" if running else "local Watcher is not running")
+
+        feishu_state = feishu_source.state
+        record(
+            "feishu",
+            not feishu_state.stale and bool(feishu_state.last_success),
+            "fresh OAuth-backed device snapshot" if not feishu_state.stale else feishu_source.last_error,
+        )
+        policy_status = policy.repo_policy_status(repo)
+        policy_ok = (
+            isinstance(policy_status, dict)
+            and policy_status.get("authorized") is True
+            and policy_status.get("machines_yaml_status") == "valid"
+            and policy_status.get("test_reviewers_yaml_status") == "valid"
+        )
+        record("repository_policy", policy_ok,
+               str(policy_status.get("blocking_reason") or policy_status.get("status") or "policy unavailable"))
+        machine = policy.get_machine(config.dev_machine, repo=repo)
+        machine_identity = policy.machine_identity(machine, repo) if machine is not None else {}
+        identity_ok = bool(
+            machine is not None
+            and machine_identity.get("confirmed") is True
+            and machine_identity.get("stale") is False
+            and machine_identity.get("addresses")
+        )
+        record("test_machine_identity", identity_ok,
+               str(machine_identity.get("reason") or machine_identity.get("status") or "machine not authorized"))
+
+        pr_ok = False
+        stage = "unavailable"
+        try:
+            pr_snapshot = await github.get_pr(repo, pr_number)
+            state = await proxy.read_hidden_state(repo, pr_number)
+            stage = str(state.get("status", "uninitialized")) if isinstance(state, dict) else "uninitialized"
+            head = (pr_snapshot.get("head") or {}).get("sha") if isinstance(pr_snapshot, dict) else None
+            pr_ok = bool(
+                isinstance(pr_snapshot, dict)
+                and pr_snapshot.get("number") == pr_number
+                and pr_snapshot.get("state") == "open"
+                and pr_snapshot.get("merged") is False
+                and pr_snapshot.get("draft") is False
+                and _is_test_only_pr(pr_snapshot)
+                and isinstance(head, str)
+            )
+            author = pr_snapshot.get("user") if isinstance(pr_snapshot, dict) else None
+            author_login = author.get("login") if isinstance(author, dict) else None
+            author_id = author.get("id") if isinstance(author, dict) else None
+            actor_id = getattr(config, "dev_actor_id", None)
+            if (not isinstance(author_login, str)
+                    or author_login.casefold() != str(config.dev_actor).casefold()
+                    or isinstance(author_id, bool)
+                    or not isinstance(author_id, int)
+                    or (actor_id is not None and str(author_id) != str(actor_id))):
+                pr_ok = False
+                config.dev_actor_id = None
+            else:
+                config.dev_actor_id = str(author_id)
+            record("test_pr_scope", pr_ok,
+                   "configured TEST ONLY PR is open and owned by the configured account"
+                   if pr_ok else "configured PR failed ownership, lifecycle, or TEST ONLY validation")
+        except Exception as exc:
+            record("test_pr_scope", False, type(exc).__name__)
+
+        agent_core_ok = False
+        agent_core_reason = "test machine policy is unavailable"
+        if machine is not None and identity_ok:
+            try:
+                core = await controller._core_for_node(
+                    machine.node_id, repo, timeout=8,
+                    record_machine_health=False,
+                )
+                await asyncio.wait_for(core.verify(), timeout=8)
+                agent_core_ok = True
+                agent_core_reason = "authenticated read-only GET /api/auth/verify succeeded"
+            except Exception as exc:
+                agent_core_reason = type(exc).__name__
+        record("agent_core", agent_core_ok, agent_core_reason)
+        cos_ok = bool(config.deploy_evidence_enabled and all((
+            config.cos_region, config.cos_bucket,
+            config.cos_secret_id, config.cos_secret_key,
+        )))
+        record(
+            "cos_configuration", cos_ok,
+            "COS credentials and evidence bucket configured" if cos_ok
+            else "attachment evidence is unavailable; review/command processing remains available",
+            blocking=False,
+        )
+        record(
+            "attachment_ingress", evidence_service is not None,
+            "availability is checked when an attachment acceptance operation begins"
+            if evidence_service is not None else "attachment evidence is disabled by configuration",
+            blocking=False,
+        )
+
+        ready = all(
+            item["ok"] for item in checks.values() if item["blocking"]
+        )
+        return JSONResponse(
+            {"status": "ready" if ready else "not_ready", "repository": repo,
+             "pr": pr_number, "stage": stage, "checks": checks},
+            status_code=200 if ready else 503,
+        )
+
+    @app.middleware("http")
+    async def development_write_scope(request, call_next):
+        if development_scope is None:
+            return await call_next(request)
+        if request.url.path == "/webhook":
+            return JSONResponse({"detail": "webhook disabled in local dev mode"}, status_code=404)
+        if request.url.path.startswith("/api/evidence/"):
+            match = re.match(
+                r"^/api/evidence/([^/]+)/([^/]+)/pulls/([1-9][0-9]*)(?:/|$)",
+                request.url.path,
+            )
+            if match is None:
+                return JSONResponse({"detail": "not found"}, status_code=404)
+            request_repo = f"{match.group(1)}/{match.group(2)}"
+            if not _within_development_scope(config, request_repo, int(match.group(3))):
+                return JSONResponse({"detail": "not found"}, status_code=404)
+        return await call_next(request)
 
     app.include_router(webhook_router)
     app.include_router(evidence_router)

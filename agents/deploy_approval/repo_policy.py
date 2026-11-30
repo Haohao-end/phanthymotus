@@ -12,9 +12,14 @@ import stat
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Callable
 
-from .config import MAX_REPO_POLICY_FILE_BYTES, validate_repository_names
+from .config import (
+    MAX_REPO_POLICY_FILE_BYTES,
+    resolve_config_directory,
+    validate_repository_names,
+)
 from .models import MachineInfo
 
 logger = logging.getLogger(__name__)
@@ -215,7 +220,17 @@ class RepositoryPolicyStore:
             raise _LocalPolicyValidationError("unsupported local policy candidate")
         if not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_DIRECTORY"):
             raise _LocalPolicyValidationError("safe local file opening is unavailable")
-        root_parts = _LOCAL_POLICY_ROOT_PARTS
+        configured_root = os.environ.get("DEPLOY_APPROVAL_CONFIG_DIR")
+        if configured_root is None:
+            root_parts = _LOCAL_POLICY_ROOT_PARTS
+        else:
+            try:
+                config_root = Path(resolve_config_directory(configured_root))
+            except ValueError:
+                raise _LocalPolicyValidationError(
+                    "local policy configuration root is invalid",
+                ) from None
+            root_parts = tuple(config_root.parts[1:]) + ("policy-candidates",)
         if (not isinstance(root_parts, (tuple, list)) or not root_parts
                 or any(not isinstance(part, str) or not part or part in {".", ".."}
                        or "/" in part for part in root_parts)):

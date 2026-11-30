@@ -512,8 +512,43 @@ class GitHubCommandWatcher:
             self._signal_wakeup()
         return queued
 
+    def _development_target(self) -> tuple[str, int] | None:
+        if getattr(self.config, "deploy_approval_mode", "production") != "dev":
+            return None
+        value = getattr(self.config, "dev_pr", "")
+        match = re.fullmatch(r"([^/#]+/[^#]+)#([1-9][0-9]*)", value) if isinstance(value, str) else None
+        if match is None:
+            return ("", -1)
+        return match.group(1).casefold(), int(match.group(2))
+
+    def _development_pr_allowed(self, repo: str, pr_number: int) -> bool:
+        target = self._development_target()
+        return target is None or (
+            target[0] == repo.casefold() and target[1] == pr_number
+        )
+
+    def _development_actor_allowed(self, comment: dict) -> bool:
+        if getattr(self.config, "deploy_approval_mode", "production") != "dev":
+            return True
+        user = comment.get("user") if isinstance(comment, dict) else None
+        login = user.get("login") if isinstance(user, dict) else None
+        user_id = user.get("id") if isinstance(user, dict) else None
+        actor = getattr(self.config, "dev_actor", "")
+        actor_id = getattr(self.config, "dev_actor_id", None)
+        return (
+            isinstance(login, str) and isinstance(actor, str) and bool(actor)
+            and login.casefold() == actor.casefold()
+            and isinstance(actor_id, str) and actor_id.isdigit()
+            and not isinstance(user_id, bool) and str(user_id) == actor_id
+        )
+
     def _queue_priority_pr(self, item: tuple[str, int], source: str) -> bool:
         """Requeue one PR hint without duplicates, preserving its strongest trigger."""
+        if (isinstance(item, tuple) and len(item) == 2
+                and isinstance(item[0], str)
+                and type(item[1]) is int
+                and not self._development_pr_allowed(item[0], item[1])):
+            return False
         source_rank = self._priority_source_rank
         if source == "machine":
             # Machine projection has its own bounded pending scheduler and must
@@ -562,6 +597,11 @@ class GitHubCommandWatcher:
 
     def _queue_review_pr(self, item: tuple[str, int]) -> bool:
         """Keep trusted review work recoverable outside the command queue cap."""
+        if (isinstance(item, tuple) and len(item) == 2
+                and isinstance(item[0], str)
+                and type(item[1]) is int
+                and not self._development_pr_allowed(item[0], item[1])):
+            return False
         if item in self._review_pr_pending_set:
             return True
         if (not isinstance(item, tuple) or len(item) != 2
@@ -2703,6 +2743,10 @@ class GitHubCommandWatcher:
         return False
 
     def _observe_recent_command(self, repo, pr_number, comment, created_at):
+        if (not self._development_pr_allowed(repo, pr_number)
+                or (not self._is_trusted_review_completion(comment)
+                    and not self._development_actor_allowed(comment))):
+            return None
         comment_id = comment.get("id")
         if type(comment_id) is not int or comment_id <= 0:
             return None
@@ -3552,7 +3596,9 @@ class GitHubCommandWatcher:
                 created_at = self._parse_comment_time(comment.get("created_at"))
                 comment_id = comment.get("id")
                 body = comment.get("body", "")
-                if (number is None or created_at is None
+                if (number is None or not self._development_pr_allowed(repo, number)
+                        or not self._development_actor_allowed(comment)
+                        or created_at is None
                         or type(comment_id) is not int or comment_id <= 0
                         or not (isinstance(body, str)
                                 and (commands_mod.parse_command(body).is_command
@@ -3602,6 +3648,9 @@ class GitHubCommandWatcher:
         for repo in repos:
             if (not self.config.auth_valid or repo not in self.config.active_repos
                     or repo not in self.config.github_repos):
+                continue
+            target = self._development_target()
+            if target is not None and repo.casefold() != target[0]:
                 continue
             now = self._monotonic()
             if now - self._recent_discovery_monotonic.get(repo, float("-inf")) < discovery_interval:
@@ -5227,6 +5276,8 @@ class GitHubCommandWatcher:
         allow_reserved_progress: bool = False,
     ) -> bool | str:
         """Run command/baseline work, then schedule optional evidence duties."""
+        if not self._development_pr_allowed(repo, pr_number):
+            return False
         baseline_done = self._baseline_progress.setdefault(repo, set())
         baseline_required = self._authorization_baseline_required(repo, pr_number)
         baseline_ran = False
@@ -7424,6 +7475,9 @@ class GitHubCommandWatcher:
         """
         from .evidence_models import EvidenceError
 
+        if not self._development_pr_allowed(repo, pr_number):
+            return False
+
         initial_state = await self.proxy.read_hidden_state(repo, pr_number)
 
         if (
@@ -7661,6 +7715,19 @@ class GitHubCommandWatcher:
                     failure_reason=None,
                     retryable=False,
                 )
+                continue
+
+            if not self._development_actor_allowed(fresh_comment_obj):
+                # Dev takeover does not notify or dispatch commands from anyone
+                # except the configured test account. Consume only within the
+                # one explicitly scoped test PR so later authorized comments
+                # remain ordered and recoverable.
+                if state.get("head_sha"):
+                    if not await self._consume_comment_cursor(
+                        repo, pr_number, comment_id,
+                    ):
+                        return
+                    state = await self.proxy.read_hidden_state(repo, pr_number) or state
                 continue
 
             if _top_level_command(fresh_body, "authorize_evidence"):
