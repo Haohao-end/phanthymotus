@@ -85,6 +85,30 @@ AGENT_CORE_STATUS_PROBE_TIMEOUT_SECONDS = 4.0
 RUNTIME_IMAGE_CHECK_INTERVAL_SECONDS = 30 * 60
 DEPLOYMENT_UNCERTAIN_ESCALATION_SECONDS = 900
 COMMAND_GUIDANCE_MACHINE_PROBE_BUDGET_SECONDS = 10.0
+# A reply is generated from a verified machine snapshot and then written a few
+# seconds later. If that snapshot ages past AGENT_CORE_ENDPOINT_CACHE_TTL_SECONDS
+# between generation and the final write, the reply must not silently drop the
+# approval command the Summary still shows. Instead it gets its own bounded
+# re-verification; this budget is independent of (and never reuses) the
+# guidance-probe deadline that produced the original snapshot.
+REPLY_WRITE_MACHINE_PROBE_BUDGET_SECONDS = 15.0
+# A single reply passes up to three write boundaries (guidance, review recheck,
+# final write) and the pipeline can take tens of seconds, so a snapshot that was
+# just re-verified is still able to cross the TTL again before the comment is
+# posted. Cap the number of re-probe batches per reply so every boundary can
+# refresh, while an unreachable machine degrades instead of looping on Agent
+# Core.
+REPLY_MACHINE_REVERIFY_MAX_ATTEMPTS = 3
+# Reserve a sliver of the batch budget for the concurrent probe batch to stop
+# waiting and finalise partial results (retain verified endpoints, mark the
+# rest unconfirmed) before the outer wait_for hard-cancels it. This does not
+# extend the probe budget; it ends probing slightly earlier.
+COMMAND_GUIDANCE_BATCH_FINALIZE_SECONDS = 0.5
+# Upper bound on endpoints probed concurrently for one machine. Bounded so a
+# machine with many published addresses cannot fan out an unbounded number of
+# Agent Core connections, while a slow/unreachable address no longer starves
+# a fast reachable one within the guidance probe budget.
+AGENT_CORE_ENDPOINT_PROBE_CONCURRENCY = 4
 
 
 class DeployControllerError(Exception):
@@ -325,6 +349,11 @@ class DeployController:
         self._cos_retries: dict[tuple[str, int, str, int], tuple[int, float]] = {}
         self._command_reply_tracking: set[tuple[str, int, int]] = set()
         self._command_reply_delivery: dict[tuple[str, int, int], bool] = {}
+        # Bounded machine re-verifications per command reply, so a reply whose
+        # snapshot keeps expiring across write boundaries can refresh there but
+        # cannot loop on Agent Core. Keyed by repo/PR/comment; entries are
+        # dropped when the reply finishes (see _post_command_reply).
+        self._reply_machine_reverified: dict[tuple[str, int, int], tuple[int, bool]] = {}
 
     @staticmethod
     def _command_reply_key(repo: str, pr_number: int, comment_id: int):
@@ -1102,6 +1131,12 @@ class DeployController:
             raise DeployControllerError(
                 f"Agent Core {node_id} verification timed out"
             ) from e
+        except asyncio.CancelledError:
+            # The bounded-concurrency probe batch cancels slow endpoints once
+            # the batch budget is spent; reclaim the half-open client so no
+            # socket is leaked by the abandoned task.
+            await core.aclose()
+            raise
         except AgentCoreError as e:
             await core.aclose()
             raise DeployControllerError(
@@ -3190,10 +3225,7 @@ class DeployController:
                         fresh_state,
                     )
                     if identity_unconfirmed:
-                        message = (
-                            "历史部署记录的设备身份无法确认；这次没有创建重新部署申请。"
-                            "请按当前阶段显示的授权和验证结果操作。"
-                        )
+                        message = "历史部署记录的设备身份无法确认；这次没有创建重新部署申请。"
                         await self._post_command_reply(
                             repo, pr_number, comment_id, message,
                             topic="runtime-redeploy-request-identity-reconfirmation",
@@ -3259,7 +3291,7 @@ class DeployController:
                 if fresh_request_comment is None:
                     await self._post_command_reply(
                         repo, pr_number, comment_id,
-                        "这条部署申请已经失效，需要 PR 作者重新发送。",
+                        "这条部署申请已经失效，原来的申请内容不再对应当前代码。",
                         topic="runtime-redeploy-request-comment-invalid",
                     )
                     return True
@@ -3462,15 +3494,16 @@ class DeployController:
                 )
                 return state, state, False, False, True
             if drift_exists:
-                message = "已确认运行镜像存在差异，请明确选择当前已授权并验证的机器 IP。"
+                message = "已确认运行镜像存在差异；这次没有选择机器，也没有发送部署请求。"
+                # Only a confirmed image difference may report image drift.
+                topic = "runtime-redeploy-requires-current-ip"
             else:
                 message = (
                     "历史部署记录的设备身份和当前地址无法自动确认；这次没有发送部署请求。"
-                    "请按当前阶段显示的授权和验证结果操作。"
                 )
+                topic = "runtime-redeploy-requires-ip"
             await self._post_command_reply(
-                repo, pr_number, comment_id, message,
-                topic="runtime-redeploy-requires-current-ip",
+                repo, pr_number, comment_id, message, topic=topic,
             )
             return state, state, False, False, True
         try:
@@ -3571,8 +3604,7 @@ class DeployController:
                 or not drift_components):
             await self._post_command_reply(
                 repo, pr_number, comment_id,
-                "重新部署审批必须明确使用当前仓库已确认的实际机器 IP，这次没有发送部署请求。"
-                "请按 PR Summary 中当前可用的 IP 命令操作。",
+                "重新部署审批必须明确使用当前仓库已确认的实际机器 IP，这次没有发送部署请求。",
                 topic="runtime-redeploy-requires-ip",
             )
             return state, state, False, False, True
@@ -3588,8 +3620,7 @@ class DeployController:
         if not selected_endpoint:
             await self._post_command_reply(
                 repo, pr_number, comment_id,
-                "无法确认这次重新部署对应的安全机器 IP，这次没有发送部署请求。"
-                "请按 PR Summary 中当前可用的 IP 命令操作。",
+                "无法确认这次重新部署对应的安全机器 IP，这次没有发送部署请求。",
                 topic="runtime-redeploy-endpoint-unconfirmed",
             )
             return state, state, False, False, True
@@ -4012,7 +4043,7 @@ class DeployController:
                     return True
                 await self._post_command_reply(
                     repo, pr_number, comment_id,
-                    "上一次审批仍在检查部署条件，这次没有重复提交；请等待 PR Summary 更新。",
+                    "上一次审批仍在检查部署条件，这次没有重复提交。",
                     topic="deployment-already-in-progress",
                 )
                 return True
@@ -4287,7 +4318,7 @@ class DeployController:
                 await self._post_command_reply(
                     repo, pr_number, comment_id,
                     "这个地址属于无法确认或已经换绑设备的历史部署 IP；"
-                    "本次没有查询该地址或发送部署请求。请使用 PR Summary 中当前验证过的新地址。",
+                    "本次没有查询该地址，也没有发送部署请求。",
                     topic="historical-deployment-ip-reassigned",
                 )
                 return True
@@ -4752,26 +4783,12 @@ class DeployController:
                         str(item.get("ip")) for item in available_endpoints
                         if required_ids.issubset(set(item.get("component_ids", [])))
                     ))
-                    retry_candidates = ([requested_ip] if requested_ip else [])
-                    retry_candidates.extend(
-                        ip for ip in confirmed_endpoints if ip != requested_ip
-                    )
-                    retry_endpoint = next((ip for ip in retry_candidates
-                        if ip in confirmed_endpoints
-                        and self._endpoint_allowed_for_repository(
-                            repo, machine, ip, components=selected_components,
-                        )), "")
                     offline_message = (
                         "机器当前无法连接，可能未开机或网络不可达。"
                         "本次未发送部署请求。\n"
                         f"实际失败 IP：{', '.join(f'`{ip}`' for ip in failed_ips) or '未确认'}。\n"
                         f"其他已验证可用 IP：{', '.join(f'`{ip}`' for ip in available_ips) or '无'}。"
                     )
-                    if retry_endpoint:
-                        offline_message += (
-                            f"\n机器恢复后可重新审批："
-                            f"`/approve_deploy machine={retry_endpoint}`。"
-                        )
                     await self._post_command_reply(
                         repo, pr_number, comment_id, offline_message,
                         topic="machine-offline-approval-preflight",
@@ -7532,6 +7549,7 @@ class DeployController:
         endpoint_diagnostics: list[dict] | None = None,
         force_refresh: bool = False,
         only_cached: bool = False,
+        deadline: float | None = None,
     ) -> list[dict[str, object]]:
         """Authenticate and read each candidate endpoint's actual runtimes."""
         alias = str(getattr(machine, "alias", "") or "")
@@ -7704,6 +7722,10 @@ class DeployController:
         if allowed_ips is not None:
             candidates = [item for item in candidates if item["ip"] in allowed_ips]
         verified: list[dict[str, object]] = []
+        # Shared abort flag: when any concurrent endpoint probe detects that
+        # repository authorization or machine identity changed mid-batch, every
+        # in-flight probe must stop caching and the whole result is discarded.
+        abort_state = {"aborted": False}
 
         def record_endpoint_diagnostic(
             item: dict, *, status: str, reason: str, component_id: str = "",
@@ -7741,6 +7763,11 @@ class DeployController:
                     if (isinstance(diagnostic, dict)
                             and diagnostic.get("ip") == endpoint_ip):
                         diagnostic["_verification_checked_at"] = checked_at
+            # A concurrent probe may have invalidated the batch after this
+            # endpoint was authorized; never let a stale in-flight result
+            # overwrite the freshly cleared cache.
+            if abort_state["aborted"]:
+                return cached_value
             self._agent_core_verified_endpoints_cache[cache_key] = (
                 checked_at, cached_value,
             )
@@ -7862,6 +7889,10 @@ class DeployController:
             )
 
         def invalidate_machine_results(item: dict, *, request_attempted: bool) -> None:
+            # Concurrency-safe invalidation: stop all in-flight probes from
+            # caching, drop this machine's cached endpoints once, and record a
+            # single batch-level diagnostic on the shared list.
+            abort_state["aborted"] = True
             verified.clear()
             for key in list(self._agent_core_verified_endpoints_cache):
                 if (isinstance(key, tuple) and len(key) >= 2
@@ -7878,9 +7909,13 @@ class DeployController:
         for key, (checked_at, _value) in list(self._agent_core_verified_endpoints_cache.items()):
             if now - checked_at >= AGENT_CORE_ENDPOINT_CACHE_TTL_SECONDS:
                 self._agent_core_verified_endpoints_cache.pop(key, None)
-        for item in candidates:
+
+        async def probe_candidate(item: dict) -> dict | None:
+            """Verify one endpoint. Returns a verified result or ``None``."""
             candidate_started_at = time.monotonic()
             endpoint_ip = item["ip"]
+            if abort_state["aborted"]:
+                return None
             if (not self._endpoint_allowed_for_repository(
                     repo, current_machine, endpoint_ip,
                     components=requested_components,
@@ -7897,7 +7932,7 @@ class DeployController:
                     item, status="incompatible",
                     reason="该地址未通过当前仓库的机器身份或组件兼容检查。",
                 )
-                continue
+                return None
             request_attempted = False
             cache_key = (
                 repo.casefold(), alias, identity_digest, endpoint_ip,
@@ -7922,16 +7957,15 @@ class DeployController:
                         cache_state=cache_state, started_at=candidate_started_at,
                         request_attempted=False,
                     )
-                    continue
+                    return None
                 cached_endpoint = copy.deepcopy(cached[1])
                 cached_endpoint["_verification_checked_at"] = cached[0]
-                verified.append(cached_endpoint)
                 log_endpoint_verification(
                     item, stage="cache_lookup", outcome="verified",
                     cache_state=cache_state, started_at=candidate_started_at,
                     request_attempted=False,
                 )
-                continue
+                return cached_endpoint
             if only_cached:
                 log_endpoint_verification(
                     item, stage="cache_lookup", outcome="not_checked",
@@ -7943,7 +7977,7 @@ class DeployController:
                     reason="本次检查时间已用完，运行状态尚未确认。",
                     request_attempted=None,
                 )
-                continue
+                return None
             if force_refresh:
                 cache_state = "forced_refresh"
             request_state = {"attempted": False}
@@ -7979,7 +8013,7 @@ class DeployController:
                         cache_state=cache_state, started_at=candidate_started_at,
                         request_attempted=request_attempted,
                     )
-                    continue
+                    return None
                 supported_ids: list[str] = []
                 runtime_observations: dict[str, dict[str, str]] = {}
                 runtime_failures: list[tuple[str, str, str]] = []
@@ -8105,7 +8139,7 @@ class DeployController:
                         cache_state=cache_state, started_at=candidate_started_at,
                         request_attempted=request_attempted,
                     )
-                    return []
+                    return None
                 for component_id, component_label, reason in runtime_failures:
                     record_endpoint_diagnostic(
                         item, status="runtime_incompatible",
@@ -8133,7 +8167,7 @@ class DeployController:
                         cache_state=cache_state, started_at=candidate_started_at,
                         request_attempted=request_attempted,
                     )
-                    continue
+                    return None
                 result: dict[str, object] = {
                     "ip": endpoint_ip,
                     "label": item.get("label", ""),
@@ -8148,20 +8182,21 @@ class DeployController:
                         if isinstance(diagnostic, dict)
                         and diagnostic.get("ip") == endpoint_ip
                     ]
-                verified.append(remember_endpoint_result(cache_key, result))
+                endpoint_result = remember_endpoint_result(cache_key, result)
                 log_endpoint_verification(
                     item, stage=probe_stage,
                     outcome="partial" if runtime_failures else "verified",
                     cache_state=cache_state, started_at=candidate_started_at,
                     request_attempted=request_attempted,
                 )
+                return endpoint_result
             except Exception as exc:
                 request_attempted = request_state.get("attempted") is True
                 if policy_binding_changed(endpoint_ip):
                     invalidate_machine_results(
                         item, request_attempted=request_attempted,
                     )
-                    return []
+                    return None
                 status, reason, attempted = failure_details(
                     exc, request_attempted=request_attempted,
                 )
@@ -8190,6 +8225,106 @@ class DeployController:
                         cache_state=cache_state, started_at=candidate_started_at,
                         request_attempted=False,
                     )
+                return None
+
+        # Probe candidate endpoints with bounded concurrency. A slow or
+        # unreachable address must not consume the whole batch budget before a
+        # reachable one is attempted; each task caches its own scoped result as
+        # soon as it completes, so completed valid results survive a later
+        # cancellation of the still-running endpoints.
+        semaphore = asyncio.Semaphore(AGENT_CORE_ENDPOINT_PROBE_CONCURRENCY)
+
+        async def guarded_probe(item: dict) -> dict | None:
+            async with semaphore:
+                return await probe_candidate(item)
+
+        tasks = {
+            asyncio.create_task(guarded_probe(item)): item
+            for item in candidates
+        }
+        timed_out = False
+        pending: set[asyncio.Task] = set(tasks)
+        try:
+            while pending:
+                wait_timeout = None
+                if deadline is not None:
+                    wait_timeout = max(0.0, deadline - time.monotonic())
+                done, pending = await asyncio.wait(
+                    pending, timeout=wait_timeout,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for task in done:
+                    if task.cancelled():
+                        continue
+                    try:
+                        endpoint_result = task.result()
+                    except Exception as exc:  # defensive: probe already handles its own errors
+                        logger.info(
+                            "agent_core endpoint probe raised repo=%s machine=%s "
+                            "endpoint_ref=%s reason=%s",
+                            repo, alias or "unbound",
+                            self._redacted_endpoint_reference(
+                                str(tasks.get(task, {}).get("ip", "") or ""),
+                            ),
+                            type(exc).__name__,
+                        )
+                        continue
+                    if (isinstance(endpoint_result, dict)
+                            and not abort_state["aborted"]):
+                        verified.append(endpoint_result)
+                if abort_state["aborted"]:
+                    # A probe detected a mid-batch identity/authorization
+                    # change; stop the remaining probes instead of waiting out
+                    # their network timeouts.
+                    break
+                if not done and pending:
+                    # Batch budget elapsed while slow addresses are still
+                    # probing. Keep every already-completed valid result and
+                    # stop waiting; unfinished endpoints are marked unconfirmed.
+                    timed_out = True
+                    break
+        except asyncio.CancelledError:
+            # Outer budget exhausted (wait_for) or the caller was cancelled:
+            # cancel and reclaim every in-flight probe. Results already cached
+            # by completed probes remain valid; unfinished endpoints are
+            # reported as unconfirmed by the caller's only_cached recovery.
+            abort_state["aborted"] = True
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+        # Under a shared deadline that cut the batch short, any candidate that
+        # produced neither a verified result nor an explicit diagnostic was not
+        # conclusively checked. Mark it unconfirmed rather than silently
+        # dropping it.
+        if not abort_state["aborted"]:
+            diagnosed_ips = {
+                item.get("ip") for item in (endpoint_diagnostics or [])
+                if isinstance(item, dict)
+            }
+            verified_ips = {
+                endpoint.get("ip") for endpoint in verified
+                if isinstance(endpoint, dict)
+            }
+            for item in candidates:
+                if item.get("ip") in diagnosed_ips or item.get("ip") in verified_ips:
+                    continue
+                record_endpoint_diagnostic(
+                    item, status="not_checked",
+                    reason=(
+                        "本次检查时间已用完，运行状态尚未确认。"
+                        if timed_out else
+                        "运行状态尚未确认。"
+                    ),
+                    request_attempted=None,
+                )
         if verified and (
                 policy_binding_changed()
                 or any(not self._endpoint_allowed_for_repository(
@@ -8209,6 +8344,7 @@ class DeployController:
     async def _machine_groups_verify_endpoints(
         self, groups: list[dict], repo: str, components: list[dict] | None = None,
         *, force_refresh: bool = False, only_cached: bool = False,
+        deadline: float | None = None,
     ) -> list[dict]:
         """Restrict command generation to live, runtime-verified endpoints."""
         result = []
@@ -8394,6 +8530,7 @@ class DeployController:
                 endpoint_diagnostics=endpoint_diagnostics,
                 force_refresh=force_refresh,
                 only_cached=only_cached,
+                deadline=deadline,
             )
             latest_status = None
             latest_matches = []
@@ -8612,9 +8749,13 @@ class DeployController:
                 groups, repo, components, only_cached=True,
             )
         try:
+            inner_deadline = deadline - min(
+                COMMAND_GUIDANCE_BATCH_FINALIZE_SECONDS, remaining * 0.2,
+            )
             return await asyncio.wait_for(
                 self._machine_groups_verify_endpoints(
                     groups, repo, components, force_refresh=False,
+                    deadline=inner_deadline,
                 ),
                 timeout=remaining,
             )
@@ -9062,6 +9203,71 @@ class DeployController:
         # authentication and runtime compatibility checks.
         return ""
 
+    def _runtime_display_groups_for_render(
+        self, repo: str, checks: list[dict],
+    ) -> list[dict]:
+        """Read-only machine identity/address groups for lifecycle rendering.
+
+        These groups never carry ``verified_endpoints``, so they can only
+        contribute display identity, owners and addresses; they never produce
+        an approval command and never trigger an Agent Core scan.
+        """
+        aliases = {
+            str(check.get("machine", "") or "") for check in checks
+            if isinstance(check, dict) and check.get("machine")
+        }
+        if not aliases:
+            return []
+        try:
+            policy_status = self.policy.repo_policy_status(repo)
+        except Exception:
+            policy_status = None
+        authorized = (
+            isinstance(policy_status, dict)
+            and policy_status.get("authorized") is True
+            and policy_status.get("machines_configured") is True
+        )
+        check_ips_by_alias: dict[str, set[str]] = {}
+        for check in checks if isinstance(checks, list) else []:
+            if not isinstance(check, dict):
+                continue
+            alias = str(check.get("machine", "") or "")
+            check_ip = self._canonical_primary_ipv4(check.get("ip", ""))
+            if alias and check_ip:
+                check_ips_by_alias.setdefault(alias, set()).add(check_ip)
+        groups: list[dict] = []
+        for alias in sorted(aliases):
+            primary_ip, _, owners = self._runtime_display_identity(alias, repo)
+            machine = None
+            if authorized:
+                try:
+                    machine = self.policy.get_machine(alias, repo=repo)
+                except Exception:
+                    machine = None
+            # Show only the addresses the persisted checks actually used, and
+            # only while they remain current Policy endpoints. This mirrors the
+            # verified projection (which lists authenticated endpoints) instead
+            # of advertising every policy address, and fails closed on a stale IP.
+            current_ips = {
+                endpoint.get("ip") for endpoint in self._policy_machine_endpoints(
+                    machine, repo,
+                ) if isinstance(endpoint.get("ip"), str)
+            } if machine is not None else set()
+            endpoints = sorted(current_ips.intersection(check_ips_by_alias.get(alias, set())))
+            identity_confirmed = bool(primary_ip)
+            groups.append({
+                "alias": alias,
+                "primary_ip": primary_ip,
+                "ip": "",
+                "owners": list(owners),
+                "repo_authorized": bool(authorized and identity_confirmed),
+                "identity_confirmed": identity_confirmed,
+                "approval_available": False,
+                "verified_endpoints": [],
+                "verification_endpoints": endpoints,
+            })
+        return groups
+
     def _runtime_display_identity(self, alias: str, repo: str) -> tuple[str, str, list[str]]:
         primary_ip = ""
         owners: list[str] = []
@@ -9294,11 +9500,15 @@ class DeployController:
                 checks_by_alias.setdefault(check["machine"], []).append(check)
 
         has_verified_projection = isinstance(verified_machine_groups, list)
+        # Machine identity and repository authorization are read-only facts from
+        # the current Policy projection. Resolve them on every lifecycle write,
+        # not only when a verified command projection was supplied. Acceptance
+        # and testing writes omit the projection; blanking identity there
+        # degraded an already-verified MATCH row to "IP 未确认 / UNAVAILABLE".
+        # This performs no Agent Core scan, and approval commands below stay
+        # gated on ``has_verified_projection`` so nothing unverified is offered.
         try:
-            policy_status = (
-                self.policy.repo_policy_status(repo)
-                if has_verified_projection else None
-            )
+            policy_status = self.policy.repo_policy_status(repo)
         except Exception as exc:
             logger.warning(
                 "runtime display repository policy unavailable repo=%s reason=%s",
@@ -9312,8 +9522,7 @@ class DeployController:
         )
         try:
             policy_machines = (
-                self.policy.get_machines(repo=repo)
-                if has_verified_projection and repository_authorized else []
+                self.policy.get_machines(repo=repo) if repository_authorized else []
             )
             if not isinstance(policy_machines, list):
                 policy_machines = []
@@ -9327,9 +9536,9 @@ class DeployController:
         identities: dict[str, tuple[str, list[str], bool, str]] = {}
         diagnostics = []
         for alias, machine_checks in checks_by_alias.items():
-            primary_ip, owners = "", []
-            if has_verified_projection:
-                primary_ip, _, owners = self._runtime_display_identity(alias, repo)
+            # A stale IP still fails closed below: ``endpoint_current`` accepts
+            # the check IP only while it remains a current Policy endpoint.
+            primary_ip, _, owners = self._runtime_display_identity(alias, repo)
             machine_repository_authorized = (
                 repository_authorized
                 and sum(getattr(item, "alias", None) == alias for item in policy_machines) == 1
@@ -9374,10 +9583,15 @@ class DeployController:
             )
         else:
             # Lifecycle writes outside the serialized projection refresh may
-            # still carry older runtime rows. Render those rows without
-            # launching an unrelated Agent Core scan or offering approvals
-            # from a projection that was not verified for this write.
-            reconfirmation_groups = []
+            # still carry older runtime rows. Render the current machine identity
+            # and addresses from read-only Policy facts so an already-verified
+            # MATCH row is not degraded to "IP 未确认 / UNAVAILABLE". These groups
+            # carry no verified endpoints, so no approval command is offered and
+            # no Agent Core scan runs; a stale IP still fails closed because the
+            # check IP must remain a current Policy endpoint below.
+            reconfirmation_groups = self._runtime_display_groups_for_render(
+                repo, checks,
+            )
 
         display_checks = []
         for check in checks:
@@ -13953,7 +14167,28 @@ class DeployController:
         if not checked_times:
             # Static or unattempted diagnostics are not runtime verification.
             return
-        checked_at = min(checked_times)
+        # Age the snapshot by the verifications that actually back the shown
+        # command (the verified endpoints), not by every embedded timestamp.
+        # A machine publishes several addresses; an unreachable one (e.g. 北京)
+        # is served from a still-valid cached_failure diagnostic whose
+        # ``_verification_checked_at`` can already be near the TTL. Using the
+        # global minimum there makes the snapshot "born expired", so a freshly
+        # verified command endpoint (e.g. 深圳) is rejected at the reply write
+        # boundary even though it was just confirmed. When no endpoint verified
+        # (an all-failure snapshot) fall back to the global minimum so the
+        # negative result still ages by its actual fresh attempts.
+        verified_times: list[float] = []
+        for group in groups if isinstance(groups, list) else []:
+            if not isinstance(group, dict):
+                continue
+            for endpoint in group.get("verified_endpoints", []) or []:
+                if not isinstance(endpoint, dict):
+                    continue
+                endpoint_checked_at = endpoint.get("_verification_checked_at")
+                if (isinstance(endpoint_checked_at, (int, float))
+                        and not isinstance(endpoint_checked_at, bool)):
+                    verified_times.append(float(endpoint_checked_at))
+        checked_at = min(verified_times) if verified_times else min(checked_times)
         now = time.monotonic()
         if (checked_at > now
                 or now - checked_at >= AGENT_CORE_ENDPOINT_CACHE_TTL_SECONDS):
@@ -14740,17 +14975,17 @@ class DeployController:
         )
 
     _PARSE_ERROR_REASONS = {
-        "duplicate_argument": "命令中的同一参数填写了不止一次，请检查重复项。",
+        "duplicate_argument": "命令中的同一参数填写了不止一次。",
         "invalid_ip_format": "机器选择器的 IP 格式不正确。",
-        "extra_parameter": "这条命令不接受多余的内容，请只发送命令本身。",
-        "missing_machine_value": "机器选择器为空，请选择一个具体机器。",
+        "extra_parameter": "这条命令不接受多余的内容。",
+        "missing_machine_value": "机器选择器为空。",
         "missing_parameter": "命令缺少必填参数。",
         "invalid_parameter": "命令中的参数值不可用。",
         "unknown_argument": "命令包含不支持的参数。",
         "invalid_arguments": "命令参数格式不正确。",
         "parameter_error": "命令参数格式不正确。",
-        "command_not_found": "无法识别命令，请检查拼写。",
-        "machine_not_unique": "这个机器选择器对应多台机器，请明确选择一台。",
+        "command_not_found": "无法识别这条命令。",
+        "machine_not_unique": "这个机器选择器对应多台机器，无法唯一确定审批目标。",
         "machine_selector_not_found": "找不到你填写的机器。",
     }
 
@@ -14777,8 +15012,8 @@ class DeployController:
         ("already_processed", "这一轮已经处理过这项操作。"),
         ("already_matches", "机器上已经在运行本轮批准的镜像，不需要重新部署。"),
         ("deployment_failed", "本次部署没有完成。"),
-        ("github_timeout", "GitHub 请求暂时超时，当前无法确认命令结果；请先查看 PR Summary。"),
-        ("deployment_interrupted", "部署过程已中断，结果仍在确认中；请勿重复审批。"),
+        ("github_timeout", "GitHub 请求暂时超时，当前无法确认这条命令的结果。"),
+        ("deployment_interrupted", "部署过程已中断，结果仍在确认中。"),
         ("runtime_mismatch", "Driver 运行镜像与批准的目标不一致，部署没有开始。"),
         ("uncertain", "部署结果还在确认中，这次没有重复提交部署。"),
         ("already_in_progress", "部署正在进行中，这次没有重复提交部署。"),
@@ -14799,6 +15034,77 @@ class DeployController:
         ("request_deploy", "当前条件不允许创建部署申请。"),
         ("state_not_allowed", "当前阶段还不能执行这项操作。"),
     )
+
+    # A runtime-redeploy refusal may be a pure machine-selector failure that was
+    # routed through redeploy preparation for the current lifecycle stage. Those
+    # topics embed the exact categories returned by
+    # ``_machine_selector_failure_category``; they must be classified with the
+    # same approve-deploy error class instead of an image-drift class.
+    _MACHINE_SELECTOR_QA_CATEGORIES = frozenset({
+        "machine_directory_unavailable",
+        "machine_repository_authorization_unavailable",
+        "machine_selector_resolution_failed",
+        "machine_selector_not_found",
+        "machine_identity_unconfirmed",
+        "machine_endpoint_conflict",
+        "unknown_machine_ip",
+        "unknown_machine_alias",
+        "machine_component_incompatible",
+        "machine_connection_failed",
+        "machine_credentials_missing",
+        "machine_authentication_failed",
+        "machine_permission_denied",
+    })
+
+    # Explicit classification for every non-selector runtime-redeploy refusal.
+    # Only a refusal backed by confirmed runtime image drift may report
+    # ``runtime_image_mismatch``; nothing here is derived from topic wording.
+    _RUNTIME_REDEPLOY_QA_ERRORS = {
+        "request_already_pending": "deployment_request_already_pending",
+        "request_state_unavailable": "deployment_request_state_unavailable",
+        "request_already_matches": "runtime_image_matches",
+        "request_no_confirmed_drift": "runtime_drift_not_confirmed",
+        "request_context_changed": "pr_context_changed",
+        "request_review_invalid": "review_evidence_invalid",
+        "request_identity_reconfirmation": "machine_identity_unconfirmed",
+        "request_no_compatible_machine": "machine_incompatible",
+        "request_comment_invalid": "command_rejected",
+        "no_confirmed_drift": "runtime_drift_not_confirmed",
+        "requires_current_ip": "runtime_image_mismatch",
+        "policy_unconfigured": "machine_policy_unavailable",
+        "machine_outside_development_scope": "machine_outside_development_scope",
+        "requires_ip": "runtime_redeploy_requires_ip",
+        "endpoint_unconfirmed": "runtime_redeploy_endpoint_unconfirmed",
+        "head_changed": "pr_head_changed",
+        "deployment_in_progress": "deployment_in_progress",
+        "policy_changed": "machine_policy_unavailable",
+        "machine_removed": "machine_removed",
+        "machine_identity_changed": "machine_identity_changed",
+        "component_binding_invalid": "component_binding_invalid",
+        "component_incompatible": "machine_incompatible",
+        "already_matches": "runtime_image_matches",
+        "identity_changed": "machine_identity_unconfirmed",
+        "not_running": "component_not_running",
+        "unavailable": "machine_unavailable",
+        "no_drift": "runtime_drift_not_confirmed",
+        "already_target": "runtime_image_matches",
+        "pending_state_unavailable": "machine_unavailable",
+        "pending_not_running": "component_not_running",
+        "pending_state_unconfirmed": "machine_state_unconfirmed",
+        "machine_incompatible": "machine_incompatible",
+        "review_evidence_invalid": "review_evidence_invalid",
+        "required_before_other_machine": "deployment_sequence_required",
+    }
+
+    # The only replies that may report an unconfirmed deployment outcome. A
+    # rejected command is never classified as uncertain, so an invalid approval
+    # command can never answer that a deploy request was sent.
+    _UNCERTAIN_REPLY_TOPICS = frozenset({
+        "deployment-outcome-uncertain",
+        "deployment-post-uncertain",
+        "deployment-recovery-waiting",
+        "deployment-interrupted",
+    })
 
     # The watcher posts some rejections with only the command name in the
     # topic. Explain those in terms of the command the developer actually sent.
@@ -14871,11 +15177,11 @@ class DeployController:
             selector_reasons = {
                 "machine_directory_unavailable": "当前仓库的机器目录暂不可用，无法确认审批目标。",
                 "machine_repository_authorization_unavailable": "当前仓库的机器授权当前不可用，无法确认审批目标。",
-                "unknown_machine_ip": "这个 IP 不属于当前仓库已确认的授权机器地址；请使用当前阶段列出的真实可用 IP。",
-                "unknown_machine_alias": "当前仓库没有这个机器别名；请使用当前阶段列出的机器名称或真实可用 IP。",
+                "unknown_machine_ip": "在当前仓库授权机器列表中找不到这个 IP 对应的机器。",
+                "unknown_machine_alias": "在当前仓库授权机器列表中找不到你填写的机器别名。",
                 "machine_identity_unconfirmed": "这台机器的飞书身份或当前地址尚未确认，暂时不能审批。",
                 "machine_endpoint_conflict": "这个机器地址存在设备冲突，当前无法安全确认它属于哪台机器。",
-                "machine_selector_resolution_failed": "机器身份当前可见，但完整选择校验未能确认；请刷新 Summary 并使用其中实际列出的 IP 命令。",
+                "machine_selector_resolution_failed": "机器身份当前可见，但完整选择校验未能确认。",
                 "machine_component_incompatible": "这台机器不能部署本次需要的组件。",
                 "machine_connection_failed": "机器身份已确认，但当前无法连接机器完成部署前检查。",
                 "machine_credentials_missing": "机器身份已确认，但该机器尚未配置可用凭证。",
@@ -14888,105 +15194,105 @@ class DeployController:
         if classification == "duplicate_argument":
             argument = code_text.partition(":")[2].strip().casefold()
             duplicate_arguments = {
-                "machine": "`machine` 参数重复；审批时只能选择一个机器，请保留一个 `machine=` 并使用当前阶段列出的完整审批命令。",
+                "machine": "`machine` 参数重复；审批时只能选择一个机器。",
                 "result": "`result` 参数重复；验收结果只能选择 `pass` 或 `fail` 中的一个。",
-                "note": "`note` 说明参数重复，请只保留一个 `note=`。",
-                "replaces": "`replaces` 替代附件参数重复，请只保留一个 `replaces=`。",
-                "head": "`head` 提交版本参数重复，请只保留一个当前提交编号。",
-                "round": "`round` 轮次参数重复，请只保留一个当前轮次编号。",
-                "id": "`id` 附件编号参数重复，请只保留一个附件编号。",
+                "note": "`note` 说明参数重复，只允许一个 `note=`。",
+                "replaces": "`replaces` 替代附件参数重复，只允许一个 `replaces=`。",
+                "head": "`head` 提交版本参数重复，只允许一个提交编号。",
+                "round": "`round` 轮次参数重复，只允许一个轮次编号。",
+                "id": "`id` 附件编号参数重复，只允许一个附件编号。",
             }
             if argument in duplicate_arguments:
                 return duplicate_arguments[argument]
             if re.fullmatch(r"[a-z][a-z0-9_]{0,39}", argument):
-                return f"参数 `{argument}` 重复，请只保留一个值。"
+                return f"参数 `{argument}` 重复，只允许填写一个值。"
         if classification == "invalid_ip_format":
-            return "`machine` 参数必须是有效 IPv4 或当前仓库中的机器别名；审批地址请使用当前阶段列出的完整命令。"
+            return "`machine` 参数的 IP 格式不正确；必须是有效 IPv4 或当前仓库中的机器别名。"
         if classification == "missing_machine_value":
-            return "`machine` 参数没有填写机器；请使用当前阶段列出的完整 IP 审批命令，或按阶段规则直接审批。"
+            return "`machine` 参数为空，缺少机器选择。"
         if classification == "missing_parameter":
             parameter = code_text.partition(":")[2].strip().casefold()
             if parameter == "result":
-                return "缺少 `result` 参数；请填写 `/record_test result=pass` 或 `/record_test result=fail`。"
+                return "缺少 `result` 参数；这条命令需要填写通过或未通过的结果。"
             if parameter == "id" and command_kind == "remove_evidence":
-                return "缺少 `id` 附件编号；请使用当前 PR 中真实附件的编号。"
+                return "缺少 `id` 附件编号；该参数必须是当前 PR 中真实存在的附件编号。"
             if parameter:
-                return f"缺少必填参数 `{parameter}`；请按命令说明补上该参数的实际值。"
-            return "这条命令缺少必填参数；请按该命令要求补齐。"
+                return f"缺少必填参数 `{parameter}`。"
+            return "这条命令缺少必填参数。"
         if classification == "invalid_parameter":
             parameter = code_text.partition(":")[2].strip().casefold()
             if parameter == "result":
-                return "`result` 只能填写 `pass` 或 `fail`；正确写法为 `/record_test result=pass` 或 `/record_test result=fail`。"
+                return "`result` 参数值不可用；只能是 `pass` 或 `fail`。"
             if parameter == "head":
-                return "`head` 必须填写当前 PR 的完整 40 位提交编号。"
+                return "`head` 参数值无效或不正确；必须填写当前 PR 的完整 40 位提交编号。"
             if parameter == "round":
-                return "`round` 必须填写绑定当前提交的部署轮次编号。"
+                return "`round` 参数值无效；必须填写绑定当前提交的部署轮次编号。"
             if parameter == "id":
-                return "`id` 必须填写当前 PR 中真实存在的附件编号。"
+                return "`id` 参数值无效或不正确；必须填写当前 PR 中真实存在的附件编号。"
             if parameter:
-                return f"参数 `{parameter}` 的值不正确，请按该参数要求填写。"
+                return f"参数 `{parameter}` 的值无效或不正确。"
         if classification == "unknown_argument":
             arguments = [
                 item.strip() for item in code_text.partition(":")[2].split(",")
                 if item.strip()
             ]
-            names = "、".join(f"`{item}`" for item in arguments)
+            names = "、".join(f"`{item}`" for item in arguments) or "填写的参数"
             command = (
                 command_kind.casefold().replace("-", "_")
                 if isinstance(command_kind, str) else ""
             )
             if command == "approve_deploy":
-                return (
-                    f"参数 {names or '填写的参数'} 不适用于 `/approve_deploy`；"
-                    "该命令只接受可选的 `machine=`，请使用当前阶段列出的完整审批命令。"
-                )
+                return f"不支持 {names} 参数；审批只接受可选的 `machine=`。"
             if command == "request_deploy":
-                return "`/request_deploy` 不接受参数；请只发送命令本身。"
+                return f"不支持 {names} 参数。"
             if command == "request_acceptance":
-                return "`/request_acceptance` 不接受参数；请只发送命令本身。"
+                return f"不支持 {names} 参数。"
             if command == "record_test":
-                return (
-                    f"参数 {names or '填写的参数'} 不适用于 `/record_test`；"
-                    "请使用 `/record_test result=pass` 或 `/record_test result=fail`。"
-                )
+                return f"不支持 {names} 参数；结果只接受 `result=`。"
+            if command == "deploy_status":
+                return f"不支持 {names} 参数。"
+            if command == "deploy_help":
+                return f"不支持 {names} 参数。"
             if command == "submit_evidence":
                 return (
-                    f"参数 {names or '填写的参数'} 不适用于 `/submit_evidence`；"
+                    f"不支持 {names} 参数；"
                     "该命令接受 `head`、`round`，以及可选的 `machine`、`note`、`replaces`。"
                 )
             if command == "remove_evidence":
                 return (
-                    f"参数 {names or '填写的参数'} 不适用于 `/remove_evidence`；"
-                    "该命令需要当前 `head`、`round` 和真实附件 `id`。"
+                    f"不支持 {names} 参数；"
+                    "该命令需要 `head`、`round` 和真实附件 `id`。"
                 )
-            return f"参数 {names or '填写的参数'} 不适用于这条命令；请按该命令支持的参数填写。"
+            if command == "evidence_link":
+                return f"不支持 {names} 参数；该命令只接受 `id=`。"
+            return f"不支持 {names} 参数。"
         if classification == "extra_parameter":
             command = (
                 command_kind.casefold().replace("-", "_")
                 if isinstance(command_kind, str) else ""
             )
             if command == "approve_deploy":
-                return "`/approve_deploy` 不接受额外内容；请只发送裸命令，或使用当前阶段列出的 `machine=` 完整审批命令。"
+                return "不接受多余参数；审批只接受裸命令或单个 `machine=`。"
             if command in {"request_deploy", "request_acceptance", "deploy_status"}:
-                return f"`/{command}` 不接受参数；请只发送命令本身。"
+                return "不接受多余参数。"
             if command == "record_test":
-                return "`/record_test` 请使用 `/record_test result=pass` 或 `/record_test result=fail`。"
+                return "不接受多余参数；结果只接受 `result=pass` 或 `result=fail`。"
             if command in {"submit_evidence", "remove_evidence"}:
-                return f"`/{command}` 不接受位置参数；请使用该命令要求的 `key=value` 参数。"
-            return "命令包含额外内容；请按当前命令支持的写法发送。"
+                return "不接受位置参数。"
+            return "命令包含多余参数。"
         if classification == "invalid_arguments":
             command = (
                 command_kind.casefold().replace("-", "_")
                 if isinstance(command_kind, str) else ""
             )
             if command == "approve_deploy":
-                return "`/approve_deploy` 参数格式不正确；请只发送裸命令，或使用当前阶段列出的完整 `machine=` 审批命令。"
+                return "参数格式不正确；审批只接受裸命令或单个 `machine=`。"
             if command == "record_test":
-                return "`/record_test` 参数格式不正确；正确写法为 `/record_test result=pass` 或 `/record_test result=fail`。"
+                return "参数格式不正确；结果只接受 `result=pass` 或 `result=fail`。"
             if command in {"submit_evidence", "remove_evidence"}:
-                return f"`/{command}` 参数格式不正确；请使用命令要求的 `key=value` 参数。"
+                return "参数格式不正确；只接受 `key=value` 参数。"
             if command:
-                return f"`/{command}` 参数格式不正确；请按该命令支持的写法发送。"
+                return "参数格式不正确。"
         if classification in self._PARSE_ERROR_REASONS:
             return self._PARSE_ERROR_REASONS[classification]
         if exception is not None:
@@ -15005,7 +15311,7 @@ class DeployController:
                 "没有验收权限", "only the pr author", "only the", "cannot approve")):
             return "当前账号没有执行这项操作的权限。"
         if "暂时无法确认当前账号的仓库权限" in message_text:
-            return "目前无法确认当前账号的权限，请稍后再查状态后重试。"
+            return "目前无法确认当前账号的权限。"
         if any(value in message_text for value in (
                 "不是这台机器的负责人", "没有足够的仓库权限")):
             return "当前账号没有执行这台机器审批的权限。"
@@ -15057,11 +15363,11 @@ class DeployController:
         if "head changed" in message_text or "head 已变化" in message_text:
             return "PR 有了新提交，之前的审核和审批已不再对应当前代码。"
         if "github" in message_text and any(token in message_text for token in ("timeout", "timed out", "超时")):
-            return "GitHub 请求暂时超时，当前无法确认命令结果；请先查看 PR Summary。"
+            return "GitHub 请求暂时超时，当前无法确认这条命令的结果。"
         if "runtime" in message_text and any(token in message_text for token in ("mismatch", "不一致", "duplicate", "unique")):
             return "Driver 运行镜像或 Runtime ID 与批准组件不匹配，部署没有开始。"
         if "interrupted" in message_text or "中断" in message_text:
-            return "部署过程已中断，结果仍在确认中；请勿重复审批。"
+            return "部署过程已中断，结果仍在确认中。"
         if "pr is not open" in message_text or "draft" in message_text:
             return "这个 PR 当前不可部署。"
         if not message_text and not code_text and not category:
@@ -15116,6 +15422,12 @@ class DeployController:
         context_started_at = reply_started_at
         if not isinstance(comment_id, int) or comment_id <= 0:
             return False
+        # Drop any budget left behind by an earlier attempt at this reply (for
+        # example one that raised before its cleanup ran) so a fresh attempt
+        # starts with a full re-verification budget.
+        self._reply_machine_reverified.pop(
+            self._command_reply_key(repo, pr_number, comment_id), None,
+        )
         # Command replies always use the existing comment_id/result contract.
         final = True
         successful_topics = {
@@ -15151,12 +15463,18 @@ class DeployController:
         )
         error = error or rejected_topic
         normalized_topic = topic.casefold().replace("_", "-")
-        effective_result = result if result in {"accepted", "rejected", "uncertain"} else (
-            "uncertain" if any(value in normalized_topic for value in (
-                "uncertain", "outcome-unknown", "result-unknown",
-                "recovery-waiting", "deployment-interrupted",
-            )) else "rejected" if error else "accepted"
-        )
+        # A rejected command is never an unconfirmed deployment. Only the
+        # explicit uncertain topics listed in ``_UNCERTAIN_REPLY_TOPICS`` may
+        # produce the "request sent, outcome pending" wording, so an invalid
+        # command can never be answered as if a deploy had been submitted.
+        if result in {"accepted", "rejected", "uncertain"}:
+            effective_result = result
+        elif normalized_topic in self._UNCERTAIN_REPLY_TOPICS:
+            effective_result = "uncertain"
+        elif error or rejected_topic:
+            effective_result = "rejected"
+        else:
+            effective_result = "accepted"
         rejected_reply = effective_result == "rejected"
         try:
             pr = await self.proxy.get_pr(repo, pr_number)
@@ -15476,19 +15794,59 @@ class DeployController:
                 or any(self._cached_machine_adaptation(key) is None
                        for key in (guidance_cache_keys or []))))
         if machine_guidance_cache_expired:
-            message = await self._safe_machine_guidance_reply(
-                message, labels_after_guidance, state_before_guidance,
-                repo=repo, pr_number=pr_number, pr=pr,
+            # The snapshot behind this guidance expired before the reply left
+            # this method. Re-verify once on an independent budget so the reply
+            # keeps the same concrete approval command as the Summary; only a
+            # genuine verification failure falls through to the downgrade.
+            recovery = await self._recover_machine_guidance_after_expiry(
+                message, labels_after_guidance, state_before_guidance, pr,
+                repo=repo, pr_number=pr_number, comment_id=comment_id,
+                cache_keys=guidance_cache_keys,
                 review_evidence_valid=guidance_review_evidence_valid,
-                machine_snapshot_historical=True,
-                machine_groups=lifecycle_reply_context.get("verified_machine_groups"),
                 result=effective_result,
+                review_validation=lifecycle_review_validation,
             )
-            safe_guidance_used = True
-            visible_guidance_commands = self._visible_command_lines(message)
-            has_machine_approval_guidance = False
-            machine_guidance_sensitive = False
-            guidance_cache_keys.clear()
+            if recovery is not None:
+                message = recovery["message"]
+                guidance_cache_keys = recovery["cache_keys"]
+                lifecycle_reply_context["verified_machine_groups"] = recovery["groups"]
+                lifecycle_reply_context["machine_cache_key"] = recovery["cache_key"]
+                if isinstance(recovery.get("review_validation"), dict):
+                    # Rebind the final write to the Review evidence the rebuilt
+                    # guidance was regenerated against.
+                    lifecycle_review_validation = recovery["review_validation"]
+                    lifecycle_reply_context["review_validation"] = (
+                        recovery["review_validation"]
+                    )
+                if recovery["projection"]:
+                    projection_after_guidance = recovery["projection"]
+                visible_guidance_commands = self._visible_command_lines(message)
+                has_machine_approval_guidance = any(
+                    command.startswith("/approve_deploy")
+                    for command in visible_guidance_commands
+                )
+                safe_guidance_used = True
+                # The reply now carries commands backed by the fresh snapshot;
+                # the later projection/cache gates must validate that snapshot.
+                # Re-verification already proved the projection stable across
+                # its own probes, so it is not re-litigated against the
+                # pre-guidance value; authorization is still re-checked below.
+                machine_guidance_sensitive = has_machine_approval_guidance
+                machine_guidance_projection_bound = False
+            else:
+                message = await self._safe_machine_guidance_reply(
+                    message, labels_after_guidance, state_before_guidance,
+                    repo=repo, pr_number=pr_number, pr=pr,
+                    review_evidence_valid=guidance_review_evidence_valid,
+                    machine_snapshot_historical=True,
+                    machine_groups=lifecycle_reply_context.get("verified_machine_groups"),
+                    result=effective_result,
+                )
+                safe_guidance_used = True
+                visible_guidance_commands = self._visible_command_lines(message)
+                has_machine_approval_guidance = False
+                machine_guidance_sensitive = False
+                guidance_cache_keys.clear()
         if (machine_guidance_projection_bound
                 and (not projection_before_guidance
                      or projection_before_guidance != projection_after_guidance)):
@@ -15548,12 +15906,9 @@ class DeployController:
         if final:
             final_result = effective_result
             if final_result not in {"accepted", "rejected", "uncertain"}:
-                final_result = (
-                    "uncertain" if any(value in normalized_topic for value in (
-                        "uncertain", "outcome-unknown", "result-unknown",
-                        "recovery-waiting", "deployment-interrupted",
-                    )) else "rejected" if error else "accepted"
-                )
+                final_result = "uncertain" if (
+                    normalized_topic in self._UNCERTAIN_REPLY_TOPICS
+                ) else "rejected" if error else "accepted"
             final_write_started_at = time.monotonic()
             try:
                 delivered = await self._post_final_reply(
@@ -15576,9 +15931,6 @@ class DeployController:
                         guidance_cache_keys
                         if machine_guidance_sensitive else None
                     ),
-                    expected_machine_probe_deadline=lifecycle_reply_context.get(
-                        "machine_probe_deadline"
-                    ),
                     expected_review_evidence=review_evidence_for_final,
                     expected_review_validation_context=(
                         lifecycle_review_validation
@@ -15599,6 +15951,11 @@ class DeployController:
                     "command reply timing repo=%s pr=%s comment_id=%s phase=final_reply_write elapsed_seconds=%.3f",
                     repo, pr_number, comment_id,
                     time.monotonic() - final_write_started_at,
+                )
+                # The reply is done; release its bounded re-verification budget.
+                self._reply_machine_reverified.pop(
+                    self._command_reply_key(repo, pr_number, comment_id),
+                    None,
                 )
             logger.info(
                 "command reply timing repo=%s pr=%s comment_id=%s phase=total elapsed_seconds=%.3f delivered=%s",
@@ -15657,7 +16014,6 @@ class DeployController:
         expected_machine_projection_version: str = "",
         expected_parse_error: str | None = None,
         expected_machine_adaptation_cache_keys: list[tuple] | None = None,
-        expected_machine_probe_deadline: float | None = None,
         expected_review_evidence: dict | None = None,
         expected_review_validation_context: dict | None = None,
         expected_machine_groups: list[dict] | None = None,
@@ -16016,10 +16372,13 @@ class DeployController:
                     "review_validation": expected_review_validation_context,
                 })
             try:
+                # A fresh, bounded probe budget. The original guidance deadline
+                # is spent by definition on the refresh paths that reach here,
+                # so reusing it would guarantee an immediate expiry and the
+                # very reply/Summary divergence this refresh exists to avoid.
                 refreshed_guidance = await self._lifecycle_next_action_guidance(
                     repo, pr_number, detail=False, cache_only=False,
                     cache_validation_keys=refreshed_cache_keys,
-                    machine_probe_deadline=expected_machine_probe_deadline,
                     reply_context=refreshed_reply_context,
                 )
             except Exception as exc:
@@ -16126,6 +16485,34 @@ class DeployController:
                     expected_parse_error or "",
                 )
         machine_failure = machine_guidance_failure()
+        if machine_failure == "cache_expired":
+            # Same TTL race at this earlier boundary: re-verify once on an
+            # independent budget instead of downgrading a reply whose command
+            # the Summary still renders.
+            recovery = await self._recover_machine_guidance_after_expiry(
+                message, final_labels, final_state, final_pr,
+                repo=repo, pr_number=pr_number, comment_id=comment_id,
+                cache_keys=expected_machine_adaptation_cache_keys,
+                review_evidence_valid=review_context_confirmed,
+                result=result,
+                review_validation=expected_review_validation_context,
+            )
+            if recovery is not None:
+                message = recovery["message"]
+                expected_machine_adaptation_cache_keys = recovery["cache_keys"]
+                expected_machine_groups = recovery["groups"]
+                expected_machine_cache_key = recovery["cache_key"]
+                if isinstance(recovery.get("review_validation"), dict):
+                    expected_review_validation_context = recovery["review_validation"]
+                if recovery["projection"]:
+                    expected_machine_projection_version = recovery["projection"]
+                else:
+                    rebind_authorized_machine_projection()
+                machine_failure = machine_guidance_failure()
+                logger.info(
+                    "final machine guidance re-verified %s#%s comment_id=%s",
+                    repo, pr_number, comment_id,
+                )
         if machine_failure:
             logger.info(
                 "final machine guidance unavailable %s#%s comment_id=%s reason=%s",
@@ -16333,6 +16720,40 @@ class DeployController:
         # snapshot stayed fixed, ensure its local authorization/cache binding
         # is still current immediately before issuing the comment write.
         machine_failure = machine_guidance_failure()
+        if machine_failure == "cache_expired":
+            # The guidance snapshotted for this reply crossed the cache TTL
+            # while the reply was being assembled. Do not silently drop the
+            # approval command the Summary still shows: re-verify once on an
+            # independent budget and rebuild from that same final snapshot.
+            recovery = await self._recover_machine_guidance_after_expiry(
+                message, write_labels, write_state, write_pr,
+                repo=repo, pr_number=pr_number, comment_id=comment_id,
+                cache_keys=expected_machine_adaptation_cache_keys,
+                review_evidence_valid=review_context_confirmed,
+                result=result,
+                review_validation=expected_review_validation_context,
+            )
+            if recovery is not None:
+                logger.info(
+                    "final machine guidance re-verified at write boundary %s#%s comment_id=%s",
+                    repo, pr_number, comment_id,
+                )
+                message = recovery["message"]
+                expected_machine_adaptation_cache_keys = recovery["cache_keys"]
+                expected_machine_groups = recovery["groups"]
+                expected_machine_cache_key = recovery["cache_key"]
+                if isinstance(recovery.get("review_validation"), dict):
+                    expected_review_validation_context = recovery["review_validation"]
+                if recovery["projection"]:
+                    expected_machine_projection_version = recovery["projection"]
+                else:
+                    rebind_authorized_machine_projection()
+                machine_failure = machine_guidance_failure()
+            else:
+                logger.info(
+                    "final machine guidance re-verification failed at write boundary %s#%s comment_id=%s",
+                    repo, pr_number, comment_id,
+                )
         if machine_failure:
             logger.info(
                 "final machine guidance changed at write boundary %s#%s comment_id=%s reason=%s",
@@ -16361,6 +16782,13 @@ class DeployController:
                     write_pr, write_labels, topic, message,
                     expected_parse_error or "",
                 )
+        elif result == "rejected":
+            # Recovery reworded the guidance; the hidden QA block must mirror
+            # the commands the reply now actually shows.
+            qa = self._final_reply_qa(
+                write_pr, write_labels, topic, message,
+                expected_parse_error or "",
+            )
         body_parts = [comments_mod.BOT_MARKER, "", marker, result_marker, message]
         if isinstance(qa, dict) and qa:
             body_parts.append("<!-- deploy-approval-qa:" + json.dumps(qa, ensure_ascii=False) + " -->")
@@ -16399,6 +16827,115 @@ class DeployController:
                 for match in pattern.finditer(line)
             )
         return lines
+
+    def _authorized_approval_commands(self, groups: list[dict]) -> set[str]:
+        """Return the approval commands one verified snapshot authorizes.
+
+        Mirrors the command rules used by the guidance builder: only an
+        authorized machine with a confirmed identity, an approvable endpoint,
+        coverage of the components that snapshot is scoped to, an address bound
+        to exactly one machine, and the active development machine scope produce
+        a command. The snapshot passed in is already scoped to the components
+        the reply covers, so its required component set defines what a bare
+        ``/approve_deploy`` would have to cover.
+        """
+        scoped_groups = self._machine_groups_for_command_scope(
+            groups if isinstance(groups, list) else [],
+        )
+        reply_scope_ids: set[str] = set()
+        for group in scoped_groups:
+            if not isinstance(group, dict):
+                continue
+            group_ids = set(group.get("component_ids", [])) if isinstance(
+                group.get("component_ids"), (list, tuple, set),
+            ) else set()
+            required_ids = set(group.get("required_component_ids", group_ids)) \
+                if isinstance(group.get("required_component_ids", group_ids),
+                              (list, tuple, set)) else group_ids
+            reply_scope_ids |= {value for value in required_ids if isinstance(value, str)}
+        rows: list[tuple[str, str, str, set[str]]] = []
+        for group in scoped_groups:
+            if (not isinstance(group, dict)
+                    or group.get("repo_authorized") is not True
+                    or group.get("identity_confirmed") is not True
+                    or group.get("approval_available") is not True
+                    or not group.get("component_ids")):
+                continue
+            alias = str(group.get("alias", "") or "").strip()
+            if not alias:
+                continue
+            group_ids = set(group.get("component_ids", []))
+            required_ids = set(group.get("required_component_ids", group_ids))
+            if not required_ids:
+                continue
+            endpoints = [
+                endpoint for endpoint in group.get("verified_endpoints", [])
+                if isinstance(endpoint, dict)
+                and required_ids.intersection(set(endpoint.get("component_ids", [])))
+            ]
+            if not endpoints:
+                continue
+            physical_id = ""
+            for field in ("node_id", "machine_id", "machine_identity", "device_id"):
+                value = group.get(field)
+                if isinstance(value, str) and value.strip():
+                    physical_id = field + ":" + value.strip().casefold()
+                    break
+            if not physical_id:
+                physical_id = "alias:" + alias.casefold()
+            for endpoint in endpoints:
+                endpoint_ip = self._canonical_primary_ipv4(endpoint.get("ip", ""))
+                endpoint_ids = {
+                    value for value in endpoint.get("component_ids", [])
+                    if isinstance(value, str) and value
+                }
+                if not endpoint_ip or not endpoint_ids:
+                    continue
+                rows.append((alias, physical_id, endpoint_ip, endpoint_ids))
+        physical_by_ip: dict[str, set[str]] = {}
+        for _alias, physical_id, endpoint_ip, _ids in rows:
+            physical_by_ip.setdefault(endpoint_ip, set()).add(physical_id)
+        commands: set[str] = set()
+        full_machine_ids: set[str] = set()
+        full_machine_aliases: set[str] = set()
+        for alias, physical_id, endpoint_ip, endpoint_ids in rows:
+            # A shared address cannot be attributed to one machine, so the
+            # renderer never turns it into a command; neither may a reply.
+            if len(physical_by_ip.get(endpoint_ip, set())) != 1:
+                continue
+            commands.add(f"/approve_deploy machine={endpoint_ip}")
+            # A bare command means one machine covers everything this snapshot
+            # is scoped to, exactly as the renderer requires full coverage of
+            # the whole component list.
+            if reply_scope_ids and reply_scope_ids.issubset(endpoint_ids):
+                full_machine_ids.add(physical_id)
+                full_machine_aliases.add(alias)
+        scoped_alias = self._approval_machine_scope_alias()
+        if (len(full_machine_ids) == 1
+                and len(full_machine_aliases) == 1
+                and (scoped_alias is None
+                     or full_machine_aliases == {scoped_alias})):
+            commands.add("/approve_deploy")
+        return commands
+
+    def _approval_commands_still_authorized(
+        self, message: str, groups: list[dict],
+    ) -> bool:
+        """Return True when every approval command in ``message`` is still valid.
+
+        A reply that keeps a command the fresh snapshot no longer produces
+        would send an approver to an address that is not currently verified,
+        so an unknown authorization fails closed.
+        """
+        shown = [
+            command for command in self._visible_command_lines(message)
+            if command == "/approve_deploy"
+            or command.startswith("/approve_deploy machine=")
+        ]
+        if not shown:
+            return True
+        authorized = self._authorized_approval_commands(groups)
+        return all(command in authorized for command in shown)
 
     def _runtime_mismatch_detail_lines(
         self, state: dict | None, checks: list[dict] | None = None, *,
@@ -16475,6 +17012,531 @@ class DeployController:
                     (alias, value) for value in affected_ids - verified_ids
                 )
         return unavailable
+
+    async def _reverify_expired_machine_snapshot_for_reply(
+        self, repo: str, pr_number: int, comment_id: int, state: dict | None,
+        status: str, *,
+        cache_keys: list[tuple] | None, deadline_seconds: float,
+    ) -> dict | None:
+        """Re-verify a machine snapshot that expired between guidance and write.
+
+        The reply body was built from a snapshot that was still valid at
+        guidance time. If that snapshot crosses the cache TTL before the final
+        comment write, downgrading the reply to "connection unconfirmed" would
+        contradict the Summary, which keeps the freshly projected approval
+        command. Instead re-run the same bounded, concurrent, read-only Agent
+        Core verification on an independent budget and remember the result
+        under every equivalent cache key, so the rebuilt reply and the Summary
+        read one shared final snapshot. Each reply gets a bounded number of
+        these batches (one per write boundary at most), never an unbounded loop.
+
+        Returns ``None`` when no probe ran (the context moved, or the reply's
+        budget is spent), or a dict with ``groups`` (the latest probe result,
+        verified or degraded), ``cache_key``/``projection``/``status``
+        bindings, and ``ok`` indicating whether verification actually produced
+        a usable snapshot. Callers keep today's truthful downgrade whenever
+        ``ok`` is false.
+        """
+        if (not isinstance(state, dict)
+                or status not in {"deploy-ready", "deploy-requested"}
+                or not repo):
+            return None
+        reply_key = self._command_reply_key(repo, pr_number, comment_id)
+        if comment_id:
+            # Bounded, not one-shot: a snapshot verified moments ago can expire
+            # again before the comment is posted, so later write boundaries may
+            # refresh too. A batch that genuinely failed to verify is not
+            # retried inside the same reply (the machine is down); the truthful
+            # downgrade stands.
+            attempts, last_failed = self._reply_machine_reverified.get(
+                reply_key, (0, False),
+            )
+            if last_failed or attempts >= REPLY_MACHINE_REVERIFY_MAX_ATTEMPTS:
+                return None
+        components = state.get("components")
+        head_sha = state.get("head_sha")
+        if (not isinstance(components, list) or not components
+                or not isinstance(head_sha, str)
+                or not re.fullmatch(r"[0-9a-f]{40}", head_sha)):
+            return None
+        deployments = state.get("deployments", [])
+        deployments = deployments if isinstance(deployments, list) else []
+        if status == "deploy-requested" and state.get("runtime_redeploy"):
+            pending_ids = self._runtime_redeploy_pending_ids(state)
+            reply_components = [
+                item for item in components
+                if isinstance(item, dict)
+                and item.get("component_id") in pending_ids
+            ]
+        elif status == "deploy-requested":
+            deployed_ids = _component_id_set(deployments)
+            reply_components = [
+                item for item in components
+                if isinstance(item, dict)
+                and item.get("component_id") not in deployed_ids
+            ]
+        else:
+            reply_components = list(components)
+        if not reply_components:
+            return None
+        try:
+            projection_version = self._machine_projection_version(repo)
+        except Exception:
+            return None
+        # Guidance may read either the reply's scoped status-key snapshot or the
+        # Summary's ``machine-projection:<history_scope>`` snapshot, which always
+        # covers every component. Probe every component once, then bind the
+        # scoped view to the reply key and the full view to the Summary keys, so
+        # both sides read correct, freshly verified state.
+        round_id = round_id_for_state(state)
+
+        def equivalent(key: tuple) -> bool:
+            return (
+                isinstance(key, tuple) and len(key) == 8
+                and key[0] == repo.casefold() and key[1] == pr_number
+                and key[2] == head_sha and key[3] == round_id
+                and key[5] == projection_version
+                and (key[4] == status
+                     or (isinstance(key[4], str)
+                         and key[4].startswith("machine-projection:")))
+            )
+
+        candidate_keys = [key for key in cache_keys or [] if equivalent(key)]
+        reply_cache_key = self._machine_adaptation_cache_key(
+            repo, pr_number, head_sha, round_id, status,
+            reply_components, projection_version,
+        )
+        full_cache_key = self._machine_adaptation_cache_key(
+            repo, pr_number, head_sha, round_id, status,
+            list(components), projection_version,
+        )
+        # The reply reads its scoped key; the Summary may read a projection key
+        # that always covers every component. Remember the correctly scoped
+        # view under each key so whichever one either side reads is fresh and
+        # carries exactly the components that key encodes.
+        remember_keys: list[tuple] = []
+        for key in [reply_cache_key, full_cache_key, *candidate_keys]:
+            if key not in remember_keys:
+                remember_keys.append(key)
+        # Re-verification is only meaningful for the snapshot the reply was
+        # built from. If the caller validated snapshots but none matches this
+        # HEAD/round/status/projection, the context moved and the surrounding
+        # checks handle it; an empty key list means the reply had no usable
+        # snapshot, so the freshly derived key is used.
+        if cache_keys and not candidate_keys:
+            return None
+        try:
+            machine_groups = (
+                self._runtime_redeploy_machine_groups(
+                    state, list(components), repo,
+                )
+                if status == "deploy-requested" and state.get("runtime_redeploy")
+                else self._get_machine_groups_for_components(
+                    list(components), repo,
+                )
+            )
+            machine_groups = self._exclude_unconfirmed_history_endpoints(
+                machine_groups, state, repo,
+            )
+        except Exception:
+            return None
+        started_at = time.monotonic()
+        try:
+            verified_groups = await asyncio.wait_for(
+                self._machine_groups_verify_endpoints(
+                    machine_groups, repo, list(components),
+                    force_refresh=True,
+                    deadline=started_at + deadline_seconds,
+                ),
+                timeout=deadline_seconds,
+            )
+        except Exception:
+            logger.info(
+                "reply machine snapshot re-verification unavailable %s#%s",
+                repo, pr_number,
+            )
+            # Recover whatever the batch already finalised (verified endpoints
+            # and explicit diagnostics) without issuing new requests.
+            try:
+                verified_groups = await self._machine_groups_verify_endpoints(
+                    machine_groups, repo, list(components),
+                    only_cached=True,
+                )
+            except Exception:
+                verified_groups = []
+        try:
+            projection_now = self._machine_projection_version(repo)
+        except Exception:
+            projection_now = ""
+        if projection_now != projection_version:
+            return None
+        # The reply-scoped key stored what its scope encodes; the full/projection
+        # keys store the full verified set the Summary renders.
+        reply_groups = self._verified_groups_for_components(
+            verified_groups, reply_components,
+        )
+        for key in remember_keys:
+            self._remember_machine_adaptation(
+                key,
+                reply_groups if key[6] == reply_cache_key[6] and reply_groups
+                else verified_groups,
+            )
+        # "Usable" means the reply's own snapshot now holds at least one
+        # endpoint actually re-verified for the components it must show. A
+        # partial batch still counts: a reachable address keeps its command
+        # even when another address timed out.
+        ok = (
+            self._cached_machine_adaptation(reply_cache_key) is not None
+            and any(
+                isinstance(group, dict)
+                and group.get("approval_available") is True
+                for group in reply_groups
+            )
+        )
+        if comment_id:
+            # Charge this batch against the reply's budget, and latch a genuine
+            # failure so the remaining boundaries degrade instead of probing a
+            # machine that is already known to be unreachable.
+            self._reply_machine_reverified[reply_key] = (
+                attempts + 1, not ok,
+            )
+        if ok:
+            logger.info(
+                "reply machine snapshot re-verified at write boundary %s#%s elapsed_seconds=%.3f",
+                repo, pr_number, time.monotonic() - started_at,
+            )
+        else:
+            logger.info(
+                "reply machine snapshot verification failed %s#%s",
+                repo, pr_number,
+            )
+        return {
+            "ok": ok,
+            # The reply-scoped view of the freshly verified snapshot, matching
+            # what the reply must render, bound to the key it is stored under.
+            "groups": reply_groups,
+            "cache_key": reply_cache_key,
+            # The all-component view the Summary renders, bound to the key it is
+            # stored under.
+            "summary_groups": verified_groups,
+            "summary_cache_key": full_cache_key,
+            "projection": projection_version,
+            "status": status,
+        }
+
+    async def _sync_summary_with_final_machine_snapshot(
+        self, repo: str, pr_number: int, status: str, groups: list[dict],
+        projection_version: str, *, expected_state: dict | None = None,
+    ) -> bool:
+        """Render the Summary from the same final machine snapshot as the reply.
+
+        This re-reads the PR and hidden state so the lifecycle write never
+        reverts the watcher cursor; the write's own expected-state guard then
+        turns it into a no-op if anything moved concurrently. A successful
+        re-verification normally leaves the Summary byte-identical (its
+        projection marker already matches). When verification genuinely fails,
+        the Summary is rewritten from the degraded groups, so both sides drop
+        the stale approval command together.
+
+        ``expected_state`` is the state the verified groups were derived from.
+        The re-read state must still describe the same HEAD, round, component
+        scope and Review binding; a matching status label alone is not enough,
+        because a new round or component set makes those groups stale.
+        """
+        if status not in {"deploy-ready", "deploy-requested"}:
+            return False
+        try:
+            fresh_pr = await self.proxy.get_pr(repo, pr_number)
+            fresh_state = await self.proxy.read_hidden_state(repo, pr_number)
+        except Exception as exc:
+            logger.info(
+                "final machine summary sync context unavailable %s#%s reason=%s",
+                repo, pr_number, type(exc).__name__,
+            )
+            return False
+        if (not isinstance(fresh_pr, dict) or not isinstance(fresh_state, dict)
+                or fresh_pr.get("state") != "open"
+                or fresh_pr.get("merged") or fresh_pr.get("draft")
+                or fresh_state.get("status") != status):
+            return False
+        if isinstance(expected_state, dict) and not self._machine_snapshot_scope_matches(
+                expected_state, fresh_state, fresh_pr,
+        ):
+            logger.info(
+                "final machine summary sync skipped: snapshot scope changed "
+                "%s#%s",
+                repo, pr_number,
+            )
+            return False
+        try:
+            return await self._refresh_machine_adaptation_summary(
+                repo, pr_number, fresh_state, fresh_pr,
+                verified_groups=groups,
+                projection_version=projection_version,
+            )
+        except Exception as exc:
+            logger.info(
+                "final machine summary sync unavailable %s#%s reason=%s",
+                repo, pr_number, type(exc).__name__,
+            )
+            return False
+
+    def _machine_snapshot_scope_matches(
+        self, expected_state: dict, fresh_state: dict, fresh_pr: dict,
+    ) -> bool:
+        """Return True when a re-read state still describes the verified scope.
+
+        HEAD, round and the canonical component snapshot must be identical, the
+        PR HEAD must still equal the verified HEAD, and the Review evidence
+        binding must not have changed. Anything else means the machine groups
+        verified for the old scope must not be written into the new one.
+        """
+        head_sha = expected_state.get("head_sha")
+        if not isinstance(head_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", head_sha):
+            return False
+        fresh_head = fresh_state.get("head_sha")
+        if fresh_head != head_sha:
+            return False
+        if expected_state.get("status") != fresh_state.get("status"):
+            return False
+        pr_head = fresh_pr.get("head")
+        if not isinstance(pr_head, dict) or pr_head.get("sha") != head_sha:
+            return False
+        components = expected_state.get("components")
+        fresh_components = fresh_state.get("components")
+        if (not isinstance(components, list) or not isinstance(fresh_components, list)
+                or self._canonical_component_snapshot(components)
+                != self._canonical_component_snapshot(fresh_components)):
+            return False
+        evidence = expected_state.get("review_evidence")
+        fresh_evidence = fresh_state.get("review_evidence")
+        if not isinstance(evidence, dict) or not isinstance(fresh_evidence, dict):
+            return False
+        if (self._review_evidence_identity(evidence)
+                != self._review_evidence_identity(fresh_evidence)):
+            return False
+        try:
+            if round_id_for_state(expected_state) != round_id_for_state(fresh_state):
+                return False
+        except Exception:
+            return False
+        return True
+
+    async def _recover_machine_guidance_after_expiry(
+        self, message: str, labels, state: dict | None, pr: dict | None, *,
+        repo: str, pr_number: int, comment_id: int,
+        cache_keys: list[tuple] | None,
+        review_evidence_valid: bool, result: str,
+        review_validation: dict | None = None,
+    ) -> dict | None:
+        """Rebuild reply guidance from a freshly re-verified machine snapshot.
+
+        Only used when the guidance snapshot expired at a write boundary. The
+        reply keeps its concrete approval command only if re-verification
+        actually succeeds; otherwise this returns ``None`` and the caller keeps
+        the truthful downgrade (the Summary has already been re-rendered from
+        the same failed result, so both sides degrade together). The rebuilt
+        bindings are reported back so every later write-boundary gate validates
+        against the same final snapshot.
+        """
+        if not isinstance(state, dict):
+            return None
+        status_labels = [
+            label for label in labels
+            if isinstance(label, str)
+            and label.casefold().startswith(STATUS_PREFIX.casefold())
+        ] if isinstance(labels, list) else []
+        if len(status_labels) != 1:
+            return None
+        _, separator, status = status_labels[0].partition(":")
+        status = status.strip() if separator else ""
+        if status not in {"deploy-ready", "deploy-requested"}:
+            return None
+        verification = await self._reverify_expired_machine_snapshot_for_reply(
+            repo, pr_number, comment_id, state, status,
+            cache_keys=cache_keys,
+            deadline_seconds=REPLY_WRITE_MACHINE_PROBE_BUDGET_SECONDS,
+        )
+        if verification is None:
+            # No bounded probe ran (context moved, or the per-reply budget is
+            # spent). Leave the Summary as the watcher rendered it.
+            return None
+        if verification["ok"] is not True:
+            # A real verification failure: re-render the Summary from the same
+            # failed snapshot so the reply's truthful downgrade and the Summary
+            # drop the stale command together.
+            await self._sync_summary_with_final_machine_snapshot(
+                repo, pr_number, status, verification["summary_groups"],
+                verification["projection"], expected_state=state,
+            )
+            return None
+        cache_key = verification["cache_key"]
+        verified_groups = verification["groups"]
+        refreshed_keys: list[tuple] = [cache_key]
+        refreshed_context: dict = {
+            "_initial_snapshot": {
+                "pr": copy.deepcopy(pr),
+                "state": copy.deepcopy(state),
+                "labels": copy.deepcopy(labels),
+            },
+        }
+        if (review_evidence_valid and isinstance(state.get("review_evidence"), dict)
+                and isinstance(state.get("components"), list)):
+            head_sha = state.get("head_sha")
+            refreshed_context.update({
+                "review_context_valid": True,
+                "head_sha": head_sha,
+                "round_id": round_id_for_state(state),
+                "status": state.get("status"),
+                "review_evidence_identity": self._review_evidence_identity(
+                    state["review_evidence"],
+                ),
+                "component_snapshot": self._canonical_component_snapshot(
+                    state["components"],
+                ),
+                # Carry the caller's already-valid Review validation so the
+                # rebuild does not re-litigate evidence it has confirmed; when
+                # absent, guidance validates it itself and reports back below.
+                "review_validation": (
+                    review_validation
+                    if isinstance(review_validation, dict) else None
+                ),
+            })
+        try:
+            refreshed_guidance = await self._lifecycle_next_action_guidance(
+                repo, pr_number, detail=False, cache_only=False,
+                cache_validation_keys=refreshed_keys,
+                reply_context=refreshed_context,
+            )
+        except Exception:
+            refreshed_guidance = ""
+        # Guidance re-validates the Review evidence when the caller's context
+        # was not already trusted and records the result here; hand it back so
+        # the final write binds to the same evidence the reply was built
+        # against.
+        refreshed_review_validation = refreshed_context.get("review_validation")
+        # The rebuild must have used the snapshot we just re-verified. Guidance
+        # may read the plain status key or the projection key, so accept any
+        # refreshed key describing the same HEAD/round/status/projection with
+        # the same component scope; anything else means the context moved.
+        expected_head = state.get("head_sha")
+        expected_round_id = round_id_for_state(state)
+        expected_projection = verification["projection"]
+
+        def equivalent(key: tuple) -> bool:
+            return (
+                isinstance(key, tuple) and len(key) == 8
+                and key[0] == repo.casefold() and key[1] == pr_number
+                and key[2] == expected_head and key[3] == expected_round_id
+                and key[5] == expected_projection
+                and key[6] == cache_key[6]
+                and (key[4] == status
+                     or (isinstance(key[4], str)
+                         and key[4].startswith("machine-projection:")))
+            )
+
+        valid_keys = [
+            key for key in refreshed_keys
+            if equivalent(key) and self._cached_machine_adaptation(key) is not None
+        ]
+        if not valid_keys:
+            # The guidance moved to a different snapshot (HEAD/round/policy/
+            # components changed). Do not claim an approval command from a
+            # snapshot that no longer applies; keep the truthful downgrade.
+            return None
+        # The Summary always renders every component, so read its full verified
+        # set back from the snapshot we just stored, not the reply's scoped
+        # view. That keeps the Summary's deployed-component rows intact.
+        summary_groups = (
+            self._cached_machine_adaptation(verification["summary_cache_key"])
+            or verified_groups
+        )
+        # Bind the later gates to the exact snapshot guidance read: the cached
+        # value under its key, so machine_guidance_failure() compares like with
+        # like and does not re-downgrade a reply that is already consistent.
+        bound_key = valid_keys[0]
+        bound_groups = self._cached_machine_adaptation(bound_key) or verified_groups
+        if not refreshed_guidance:
+            # Re-verification succeeded but guidance could not be rebuilt. Keep
+            # the old reply only when this fresh snapshot still produces every
+            # approval command it shows; an address that dropped out of
+            # verification (or an approvability change) must not be carried
+            # over from the expired snapshot, so degrade both sides instead.
+            if not self._approval_commands_still_authorized(message, bound_groups):
+                logger.info(
+                    "reply guidance rebuild unavailable and old commands no longer "
+                    "authorized %s#%s comment_id=%s",
+                    repo, pr_number, comment_id,
+                )
+                await self._sync_summary_with_final_machine_snapshot(
+                    repo, pr_number, status, summary_groups,
+                    verification["projection"], expected_state=state,
+                )
+                return None
+            await self._sync_summary_with_final_machine_snapshot(
+                repo, pr_number, status, summary_groups,
+                verification["projection"], expected_state=state,
+            )
+            return {
+                "message": message,
+                "cache_keys": valid_keys,
+                "groups": bound_groups,
+                "cache_key": bound_key,
+                "projection": verification["projection"],
+                "status": status,
+                "review_validation": refreshed_review_validation,
+            }
+        reply_blocks = message.split("\n\n")
+        if result == "rejected":
+            reason_text = (
+                reply_blocks[1].partition("：")[2].strip()
+                if len(reply_blocks) > 1
+                and reply_blocks[1].startswith("原因：")
+                else self._GENERIC_ERROR_REASON
+            )
+            rebuilt = self._format_user_reply(
+                self._failure_lead(reason_text), refreshed_guidance,
+            )
+        elif len(reply_blocks) > 1:
+            rebuilt = "\n\n".join([*reply_blocks[:-1], refreshed_guidance])
+        else:
+            rebuilt = f"{message}\n\n{refreshed_guidance}"
+        # The rebuilt guidance must be backed by the same fresh snapshot. If it
+        # names a command this snapshot does not authorize (for example the
+        # rebuild fell back to a wider machine scope), do not publish it.
+        if not self._approval_commands_still_authorized(rebuilt, bound_groups):
+            logger.info(
+                "rebuilt reply guidance carries unauthorized approval command "
+                "%s#%s comment_id=%s",
+                repo, pr_number, comment_id,
+            )
+            await self._sync_summary_with_final_machine_snapshot(
+                repo, pr_number, status, summary_groups,
+                verification["projection"], expected_state=state,
+            )
+            return None
+        # Keep the Summary on this same final snapshot: refresh it from the
+        # full verified set (the Summary renders every component) so both sides
+        # agree on which addresses are approvable. A matching projection marker
+        # makes this a no-op; a changed endpoint set (or an address that
+        # dropped out of verification during the rebuild) is reflected in both
+        # places.
+        await self._sync_summary_with_final_machine_snapshot(
+            repo, pr_number, status, summary_groups,
+            verification["projection"], expected_state=state,
+        )
+        return {
+            "message": rebuilt,
+            "cache_keys": valid_keys,
+            "groups": bound_groups,
+            "cache_key": bound_key,
+            "projection": verification["projection"],
+            "status": status,
+            # The rebuild re-validated the Review evidence (or reused the
+            # caller's valid context); hand it back so the final write binds to
+            # the same evidence the reply was generated against.
+            "review_validation": refreshed_review_validation,
+        }
 
     async def _safe_machine_guidance_reply(
         self, message: str, labels, state: dict | None, *,
@@ -16841,12 +17903,28 @@ class DeployController:
                 ("incompatible", "machine_incompatible"),
                 ("machine_selection", "machine_selection_required"),
                 ("preflight", "deployment_preflight_failed"),
-                ("runtime_redeploy", "runtime_image_mismatch"),
                 ("uncertain", "deployment_outcome_uncertain"),
             )
-            error_category = next((category for cue, category in category_rules
-                                   if cue in normalized_topic),
-                                  normalized_topic or "command_rejected")
+            if normalized_topic.startswith("runtime_redeploy_"):
+                # Runtime redeploy topics carry the selector failure suffix in
+                # their topic text (for example runtime_redeploy_unknown_machine_ip).
+                # A pure machine-selector failure must resolve to the same error
+                # class as the direct approve-deploy path; every other refusal
+                # is looked up explicitly, and only genuine confirmed drift is
+                # allowed to report runtime_image_mismatch.
+                selector_suffix = normalized_topic.removeprefix(
+                    "runtime_redeploy_"
+                ).strip("_") or ""
+                if selector_suffix in self._MACHINE_SELECTOR_QA_CATEGORIES:
+                    error_category = "approve_deploy_" + selector_suffix
+                else:
+                    error_category = self._RUNTIME_REDEPLOY_QA_ERRORS.get(
+                        selector_suffix, "command_rejected",
+                    )
+            else:
+                error_category = next((category for cue, category in category_rules
+                                       if cue in normalized_topic),
+                                      normalized_topic or "command_rejected")
         head_obj = pr.get("head", {})
         head_sha = str(head_obj.get("sha", "") or "") if isinstance(head_obj, dict) else ""
         if not re.fullmatch(r"[0-9a-f]{40}", head_sha):
@@ -17257,7 +18335,10 @@ class DeployController:
                     f"{address_note}{component_note}{requester_note}"
                 )
                 lines.append(f"`/approve_deploy machine={endpoint_ip}`")
-        return lines
+        # Several endpoints or machine records can resolve to the same approval
+        # command; each next step is shown once so the reply and its QA mirror
+        # never repeat an action.
+        return list(dict.fromkeys(lines))
 
     @staticmethod
     def _runtime_transition_owner_labels(
@@ -22731,7 +23812,7 @@ class DeployController:
                 if getattr(exc, "status_code", None) in {400, 403, 404, 409, 410, 413}:
                     await self._post_error(
                         repo, pr_number,
-                        "测试证据没有被接受，请检查上传内容后重新提交。",
+                        "测试证据没有被接受；上传内容未通过校验。",
                         comment_id=comment_id,
                     )
                     return True

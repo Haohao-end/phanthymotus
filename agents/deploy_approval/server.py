@@ -653,6 +653,38 @@ async def _resolve_active_repos(
     return active
 
 
+async def _readyz_review_components(
+    controller, repo: str, pr_number: int, pr, comments,
+) -> tuple[list[dict], str]:
+    """Resolve the components approved by the current PR Review evidence.
+
+    Mirrors the local diagnostic tool: only trusted Review evidence bound to the
+    current HEADS yields a deployable component snapshot. Returns an empty list
+    plus a reason when the snapshot is unavailable.
+    """
+    head = (pr.get("head") or {}).get("sha") if isinstance(pr, dict) else None
+    if not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}", head):
+        return [], "current PR HEAD is unavailable"
+    if not isinstance(comments, list):
+        return [], "current Review context is unavailable"
+    reasons: list[str] = []
+    evidence = await controller._review_evidence_from_comments(
+        repo, pr_number, head, comments,
+        recheck_latest_comments=True,
+        require_exact_pr_context=True,
+        failure_reason=reasons,
+    )
+    if (evidence is None or not evidence.run_binding_valid
+            or evidence.test_results_block_deployment):
+        return [], reasons[0] if reasons else "Review evidence is incomplete or untrusted"
+    builds = controller._review_build_infos(repo, evidence)
+    components = await controller._build_component_snapshot(
+        repo, pr_number, head, builds,
+    ) or []
+    if not components:
+        return [], "trusted Review evidence has no deployable component snapshot"
+    return components, "current trusted Review components"
+
 
 async def _lifespan_cleanup(
     watcher, controller, github, github_auth, *, background_tasks=(), feishu_source=None,
@@ -983,8 +1015,11 @@ def create_app(config: Config | None = None):
 
         pr_ok = False
         stage = "unavailable"
+        pr_snapshot = None
+        comments = None
         try:
             pr_snapshot = await github.get_pr(repo, pr_number)
+            comments = await github.get_issue_comments(repo, pr_number)
             state = await proxy.read_hidden_state(repo, pr_number)
             stage = str(state.get("status", "uninitialized")) if isinstance(state, dict) else "uninitialized"
             head = (pr_snapshot.get("head") or {}).get("sha") if isinstance(pr_snapshot, dict) else None
@@ -1019,14 +1054,153 @@ def create_app(config: Config | None = None):
         agent_core_ok = False
         agent_core_reason = "test machine policy is unavailable"
         if machine is not None and identity_ok:
+            # Probe every currently confirmed endpoint of the authorized test
+            # machine, not just the primary node_host. A machine may publish
+            # multiple Feishu addresses (e.g. 深圳/北京) and any single
+            # unreachable one must not fail readiness while another endpoint
+            # passes repository authorization, identity, authentication and
+            # full component-compatibility verification.
             try:
-                core = await controller._core_for_node(
-                    machine.node_id, repo, timeout=8,
-                    record_machine_health=False,
-                )
-                await asyncio.wait_for(core.verify(), timeout=8)
-                agent_core_ok = True
-                agent_core_reason = "authenticated read-only GET /api/auth/verify succeeded"
+                if isinstance(pr_snapshot, dict) and isinstance(comments, list):
+                    components, component_reason = await _readyz_review_components(
+                        controller, repo, pr_number, pr_snapshot, comments,
+                    )
+                else:
+                    components, component_reason = (
+                        [], "current Review context is unavailable",
+                    )
+                if not components:
+                    agent_core_reason = component_reason
+                else:
+                    groups = controller._get_machine_groups_for_components(
+                        components, repo,
+                    )
+                    # Scope strictly to the authorized test machine; never
+                    # authenticate or probe another machine's endpoints.
+                    target_group = next((
+                        group for group in (groups if isinstance(groups, list) else [])
+                        if isinstance(group, dict)
+                        and str(group.get("alias", "")) == machine.alias
+                    ), None)
+                    requested_ids = {
+                        item.get("component_id") for item in components
+                        if isinstance(item, dict)
+                        and isinstance(item.get("component_id"), str)
+                    }
+                    try:
+                        endpoint_rows = controller._policy_machine_endpoints(
+                            machine, repo,
+                        )
+                    except Exception:
+                        endpoint_rows = []
+                    endpoints = [
+                        str(row.get("ip", "")) for row in endpoint_rows
+                        if isinstance(row, dict) and row.get("ip")
+                    ]
+                    if target_group is None:
+                        agent_core_reason = (
+                            "the authorized test machine is not present in the "
+                            "current repository machine policy"
+                        )
+                    elif not endpoints:
+                        agent_core_reason = (
+                            "the authorized test machine has no current confirmed "
+                            "endpoint"
+                        )
+                    else:
+                        async def _probe_one_endpoint(
+                            endpoint_ip: str,
+                        ) -> tuple[bool, str]:
+                            # Probe exactly one endpoint through the existing
+                            # verification method so each address is judged
+                            # independently. A slow/unreachable endpoint (e.g.
+                            # 北京) must not delay a reachable one (e.g. 深圳).
+                            group_copy = dict(target_group)
+                            group_copy["verification_endpoints"] = [endpoint_ip]
+                            try:
+                                result = await controller._machine_groups_verify_endpoints(
+                                    [group_copy], repo, components,
+                                    force_refresh=True,
+                                )
+                            except Exception as exc:
+                                return False, type(exc).__name__
+                            group = next((
+                                item for item in result
+                                if isinstance(item, dict)
+                                and str(item.get("alias", "")) == machine.alias
+                            ), None)
+                            if group is None:
+                                return False, "endpoint verification produced no result"
+                            if (group.get("repo_authorized") is not True
+                                    or group.get("identity_confirmed") is not True):
+                                blocking = group.get("blocking_reasons", [])
+                                return False, "; ".join(
+                                    str(item) for item in blocking
+                                    if item
+                                ) or "machine identity or repository authorization is not confirmed"
+                            covered = next((
+                                item for item in group.get("verified_endpoints", [])
+                                if isinstance(item, dict)
+                                and requested_ids.issubset(
+                                    set(item.get("component_ids", []))
+                                )
+                            ), None) if isinstance(
+                                group.get("verified_endpoints"), list) else None
+                            if covered is not None:
+                                return True, ""
+                            diagnostics = group.get("endpoint_diagnostics", [])
+                            reasons = [
+                                str(row.get("reason")) for row in diagnostics
+                                if isinstance(row, dict) and row.get("reason")
+                            ] if isinstance(diagnostics, list) else []
+                            return False, "; ".join(dict.fromkeys(reasons)) or (
+                                "endpoint did not pass full component compatibility "
+                                "verification"
+                            )
+
+                        pending = {
+                            asyncio.create_task(_probe_one_endpoint(endpoint_ip))
+                            for endpoint_ip in endpoints
+                        }
+                        endpoint_reasons: list[str] = []
+                        while pending:
+                            done, pending = await asyncio.wait(
+                                pending, return_when=asyncio.FIRST_COMPLETED,
+                            )
+                            for task in done:
+                                try:
+                                    endpoint_ok, endpoint_reason = task.result()
+                                except Exception as exc:
+                                    endpoint_ok, endpoint_reason = (
+                                        False, type(exc).__name__,
+                                    )
+                                if endpoint_ok:
+                                    agent_core_ok = True
+                                    agent_core_reason = (
+                                        "an authorized test machine endpoint passed "
+                                        "repository, identity, authentication and "
+                                        "full component compatibility verification"
+                                    )
+                                elif endpoint_reason:
+                                    endpoint_reasons.append(endpoint_reason)
+                            if agent_core_ok:
+                                # Stop waiting on slower (e.g. unreachable)
+                                # endpoints as soon as one endpoint verifies.
+                                for task in pending:
+                                    task.cancel()
+                                if pending:
+                                    await asyncio.gather(
+                                        *pending, return_exceptions=True,
+                                    )
+                                pending = set()
+                                break
+                        if not agent_core_ok:
+                            agent_core_reason = "; ".join(dict.fromkeys(
+                                endpoint_reasons,
+                            )) or (
+                                "no authorized test machine endpoint passed full "
+                                "verification"
+                            )
             except Exception as exc:
                 agent_core_reason = type(exc).__name__
         record("agent_core", agent_core_ok, agent_core_reason)

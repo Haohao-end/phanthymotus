@@ -1228,7 +1228,7 @@ def _local_controller_active() -> bool:
     try:
         result = subprocess.run(
             ["ps", "-axo", "uid=,command="],
-            capture_output=True, text=True, timeout=5, check=False,
+            capture_output=True, text=True, encoding="utf-8", errors="surrogateescape", timeout=5, check=False,
         )
         for line in result.stdout.splitlines():
             fields = line.strip().split(maxsplit=1)
@@ -1266,7 +1266,7 @@ def _probe_process(pid: int) -> dict[str, Any]:
         result = subprocess.run(
             ["ps", "-p", str(pid), "-o", "uid=", "-o", "stat=",
              "-o", "lstart=", "-o", "command="],
-            capture_output=True, text=True, timeout=5, check=False,
+            capture_output=True, text=True, encoding="utf-8", errors="surrogateescape", timeout=5, check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
         return {"state": "unknown"}
@@ -1317,7 +1317,7 @@ def _port_listener_pids() -> set[int] | None:
     try:
         result = subprocess.run(
             ["lsof", "-nP", "-t", "-iTCP:25011", "-sTCP:LISTEN"],
-            capture_output=True, text=True, timeout=5, check=False,
+            capture_output=True, text=True, encoding="utf-8", errors="surrogateescape", timeout=5, check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
@@ -1344,7 +1344,7 @@ def _verified_local_controller_listener() -> dict[str, Any] | None:
     try:
         result = subprocess.run(
             ["lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn"],
-            capture_output=True, text=True, timeout=5, check=False,
+            capture_output=True, text=True, encoding="utf-8", errors="surrogateescape", timeout=5, check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
@@ -1484,7 +1484,7 @@ def _start(values: dict[str, str]) -> int:
             raise DevToolError("local Python Controller exited during startup; inspect dev-controller.log")
         result = subprocess.run(
             ["ps", "-p", str(process.pid), "-o", "lstart="],
-            capture_output=True, text=True, timeout=5, check=False,
+            capture_output=True, text=True, encoding="utf-8", errors="surrogateescape", timeout=5, check=False,
         )
         started = result.stdout.strip()
         if result.returncode != 0 or not started:
