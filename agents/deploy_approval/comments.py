@@ -66,6 +66,21 @@ def _short_digest(image_ref: str) -> str:
     return ""
 
 
+def _runtime_checked_at_beijing(value):
+    """Render a runtime check timestamp as Beijing wall time, best-effort."""
+    if not value:
+        return ""
+    try:
+        parsed = _dt.datetime.fromisoformat(
+            str(value).replace("Z", "+00:00"),
+        )
+    except (TypeError, ValueError):
+        return ""
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        return ""
+    return parsed.astimezone(_BEIJING).strftime("%Y-%m-%d %H:%M:%S")
+
+
 def _compact_image_ref(image_ref: str) -> str:
     """Display an image_ref: full tag for tag form, short digest for legacy digest form."""
     if "@sha256:" in (image_ref or ""):
@@ -733,7 +748,8 @@ def runtime_image_checks_block(
                      or repo_authorization is not True)):
             status = "unavailable"
         check_key = (
-            key, tuple(verified_ips), component_id, status, target_image, observed_image,
+            key, tuple(verified_ips), component_id, status, target_image,
+            observed_image, check.get("checked_at", ""),
         )
         if check_key in seen_checks:
             continue
@@ -757,6 +773,7 @@ def runtime_image_checks_block(
                 runtime_failure_reason(check, group, diagnostic)
                 if status == "unavailable" else ""
             ),
+            "checked_at": check.get("checked_at"),
         }
         owners = _owner_names({}, {}, group)
         machine_row = grouped.setdefault(key, {
@@ -814,6 +831,9 @@ def runtime_image_checks_block(
                     f"    当前运行：<code>{_escape(item['observed'])}</code>",
                     "    运行镜像与本轮批准镜像一致。",
                 ])
+                checked = _runtime_checked_at_beijing(item.get("checked_at"))
+                if checked:
+                    lines.append(f"    最近检查：{checked}")
                 if item["identity_reason"] == "historical_ip_reassigned":
                     lines.append(
                         f"    历史 IP <code>{_escape(item['history_ip'])}</code> 已关联其他飞书设备；未查询该历史地址。"
@@ -832,6 +852,9 @@ def runtime_image_checks_block(
                     )
                 else:
                     lines.append("    镜像不一致，需要重新部署。")
+                checked = _runtime_checked_at_beijing(item.get("checked_at"))
+                if checked:
+                    lines.append(f"    最近检查：{checked}")
                 if item["identity_reason"] == "historical_ip_reassigned":
                     lines.append(
                         f"    历史 IP <code>{_escape(item['history_ip'])}</code> 已关联其他飞书设备；未查询该历史地址。"
@@ -868,11 +891,17 @@ def runtime_image_checks_block(
                     "    没有查询历史 IP；不要复用旧审批命令。",
                     "    需要按 PR Summary 中当前授权并验证过的地址重新确认。",
                 ])
+                checked = _runtime_checked_at_beijing(item.get("checked_at"))
+                if checked:
+                    lines.append(f"    最近检查：{checked}")
                 for selector in item["selectors"]:
                     command = f"/approve_deploy machine={selector}"
                     if command not in existing_commands and command not in emitted_commands:
                         emitted_commands.add(command)
-                        lines.append(f"    重新确认命令：<code>{command}</code>")
+                        lines.extend([
+                            "    可执行的重新确认命令：",
+                            f"    `{command}`",
+                        ])
             elif status == "not_running":
                 lines.extend([
                     f"  - {component}：状态：UNAVAILABLE",
@@ -880,6 +909,9 @@ def runtime_image_checks_block(
                     f"    当前运行：<code>{_escape(item['observed'])}</code>",
                     "    组件当前未运行，暂时无法确认运行镜像；请等待自动检查重新确认。",
                 ])
+                checked = _runtime_checked_at_beijing(item.get("checked_at"))
+                if checked:
+                    lines.append(f"    最近检查：{checked}")
             else:
                 lines.extend([
                     f"  - {component}：状态：UNAVAILABLE",
@@ -888,6 +920,9 @@ def runtime_image_checks_block(
                 ])
                 reason = item.get("unavailable_reason") or "Agent Core 当前无法读取组件运行状态"
                 lines.append(f"    当前运行镜像无法确认：{_escape(reason)}；不能判断镜像是否一致。")
+                checked = _runtime_checked_at_beijing(item.get("checked_at"))
+                if checked:
+                    lines.append(f"    最近检查：{checked}")
         for selector in sorted(selectors):
             command = f"/approve_deploy machine={selector}"
             if command in existing_commands:
@@ -897,7 +932,10 @@ def runtime_image_checks_block(
                 continue
             emitted_commands.add(command)
             # Service supplied this exact verified IPv4 endpoint.
-            lines.append(f"  - 重新部署命令：<code>{command}</code>")
+            lines.extend([
+                "  - 重新部署命令：",
+                f"    `{command}`",
+            ])
     lines.extend(_unavailability_lines(groups))
     if not lines:
         return ""
@@ -952,6 +990,26 @@ def _next_action_body_bounds(markdown: str) -> tuple[int, int] | None:
 
     body_end = min(boundaries) if boundaries else len(markdown)
     return (body_start, body_end) if body_end >= body_start else None
+
+
+def _extract_runtime_block(markdown: str) -> str:
+    """Extract the runtime image-check block from anywhere in the markdown.
+
+    Returns the content between marker tags (exclusive), or "" if no valid
+    marker pair exists.
+    """
+    for start_marker, end_marker in (
+        (_RUNTIME_CHECKS_START, _RUNTIME_CHECKS_END),
+        (_LEGACY_RUNTIME_CHECKS_START, _LEGACY_RUNTIME_CHECKS_END),
+    ):
+        start = markdown.find(start_marker)
+        if start < 0:
+            continue
+        end = markdown.find(end_marker, start + len(start_marker))
+        if end < 0:
+            continue
+        return markdown[start + len(start_marker):end]
+    return ""
 
 
 def _runtime_marker_span(body: str) -> tuple[bool, tuple[int, int] | None]:
@@ -1077,7 +1135,11 @@ def update_runtime_image_checks(
         test_only=test_only, existing_commands=existing_commands,
         approval_machine_scope=approval_machine_scope,
     )
+    # An empty block is not a no-op: when the previous Summary still carries a
+    # runtime marker interval, pass "" so _replace_runtime_next_action removes
+    # that stale block instead of leaving it behind.
     return _replace_runtime_next_action(markdown, block)
+
 
 def _build_table(builds: list[BuildInfo], components: list[dict] | None = None) -> str:
     """Render the build results table for deploy-ready comment."""
@@ -1255,6 +1317,8 @@ def _workflow_lines(
     deployments_complete: bool | None = None,
     record_test_complete: bool = False,
     failed_stage: str = "",
+    direct_approved: bool = False,
+    runtime_blocked: bool = False,
 ) -> str:
     """Return the fixed 8-step workflow as markdown.
 
@@ -1262,6 +1326,9 @@ def _workflow_lines(
     First unchecked step marked with \u2190 **Next**.
     If all steps are checked, no Next marker is emitted.
     ``failed_stage`` decides how far a failed run may claim progress.
+    When ``direct_approved`` is true the caller approved before sending a
+    deployment request: step 3 renders "skipped (optional)" instead of a
+    plain checkmark so the audit trail does not mislead readers.
     """
     step_defs = [
         ("1. Request Review", 0, "review"),
@@ -1321,9 +1388,17 @@ def _workflow_lines(
                 checked = bool(record_test_complete)
         mark = "[x]" if checked else "[ ]"
         line = f"- {mark} {label}"
-        if not checked and not next_marked and step != "evidence":
+        # While runtime checks block progress, neither step 7 (result) nor
+        # step 8 (accepted) may advertise Next: the real next step is to
+        # resolve the block, not to record a result or accept.
+        if (not checked and not next_marked and step != "evidence"
+                and not (runtime_blocked and step in {"result", "accepted"})):
             line += " \u2190 **Next**"
             next_marked = True
+        elif (checked and direct_approved
+              and label.startswith("3. ")
+              and step == "request"):
+            line += " · 已跳过（可选）"
         lines.append(line)
 
     return "\n".join(lines)
@@ -1355,73 +1430,479 @@ def _trusted_upload_page_url(value: str, repo: str, pr_number: int) -> str:
     return value
 
 
-_UPLOAD_PAGE_BASE_CACHE: tuple[float, str] | None = None
+def fixed_upload_page_url(
+    repo: str, pr_number: int, public_base_url: str = "",
+) -> str:
+    """Return the permanent per-PR upload page from the supplied configured origin.
 
-
-def _configured_evidence_origin() -> str:
-    """Return the configured public evidence origin, cached briefly."""
-    global _UPLOAD_PAGE_BASE_CACHE
-    now = time.monotonic()
-    if (_UPLOAD_PAGE_BASE_CACHE is not None
-            and now - _UPLOAD_PAGE_BASE_CACHE[0] < 60):
-        return _UPLOAD_PAGE_BASE_CACHE[1]
-    try:
-        from .config import load_config
-        base = str(
-            getattr(load_config(), "evidence_public_base_url", "") or "",
-        ).rstrip("/")
-    except Exception:
-        base = ""
-    _UPLOAD_PAGE_BASE_CACHE = (now, base)
-    return base
-
-
-def _configured_upload_page_url(repo: str, pr_number: int) -> str:
-    """Return the configured permanent per-PR upload page for this repository.
-
-    The fixed page is public and carries no per-round capability, so the
-    Summary can always offer it without persisting a signed value. Any
-    configuration or origin problem returns "": the caller then says the link
-    is unavailable instead of showing a URL that cannot be trusted.
+    The fixed page is public and carries no per-round capability. The origin is
+    always supplied by the caller from the live Controller config; this module
+    never loads configuration on its own, so every surface (Summary, status
+    replies, notices) agrees on one origin. An invalid origin returns "".
     """
     if (not isinstance(repo, str) or not repo
             or type(pr_number) is not int or pr_number <= 0):
         return ""
-    base = _configured_evidence_origin()
+    base = _public_base(public_base_url)
+    if not base:
+        return ""
     path = _evidence_path(repo, pr_number).replace(
         "/api/evidence/", "/evidence/", 1,
     )
-    if not base or not path.startswith("/evidence/"):
+    if not path.startswith("/evidence/"):
         return ""
     return _trusted_upload_page_url(base + path, repo, pr_number)
 
 
+# Backwards-compatible alias; the origin is now always supplied by the caller.
+def _configured_upload_page_url(
+    repo: str, pr_number: int, public_base_url: str = "",
+) -> str:
+    return fixed_upload_page_url(repo, pr_number, public_base_url)
+
+
+def _owner_mentions(owners, *, mention: bool = True) -> str:
+    """Render actual machine-owner logins as one comma-separated label."""
+    valid = []
+    seen = set()
+    for owner in owners or []:
+        if not isinstance(owner, str):
+            continue
+        login = owner.strip().lstrip("@")
+        if not login or _OWNER_LOGIN_RE.fullmatch(login) is None:
+            continue
+        if login.casefold().endswith("[bot]"):
+            continue
+        key = login.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        valid.append(f"@{login}" if mention else login)
+    return "、".join(valid)
+
+
+def _upload_link_lines(upload_url: str) -> list[str]:
+    """Render the fixed upload link block, if a validated URL is available."""
+    if not upload_url:
+        return []
+    return [
+        "",
+        "上传测试视频或图片（完全可选，不影响验收）：",
+        f"[上传测试视频或图片](<{upload_url}>)",
+    ]
+
+
 def _testing_next_action(
     evidence_complete: bool, evidence_url: str = "", *,
-    repo: str = "", pr_number: int = 0,
+    repo: str = "", pr_number: int = 0, upload_public_base_url: str = "",
+    machine_owners=None, blocked_hint: str = "",
 ) -> str:
-    """Testing guidance for one deployed round (upload is fully optional)."""
-    evidence_url = _trusted_upload_page_url(evidence_url, repo, pr_number)
-    if not evidence_url:
-        evidence_url = _configured_upload_page_url(repo, pr_number)
-    lines = [
-        "机器已经部署，现在可以开始测试。",
-        "请自行验证实际效果；测试完成后由本轮部署机器的负责人执行 `/request_acceptance` 提交验收。",
-    ]
-    if evidence_url:
+    """Testing guidance for one deployed round (upload is fully optional).
+
+    The fixed upload link is derived only from the configured origin passed in
+    by the caller; it never depends on a transient HTTPS probe result. Machine
+    owners and the acceptance command are shown on clearly separated lines.
+    When ``blocked_hint`` is set (runtime image drift or an unconfirmed device
+    identity), that pending precondition replaces the acceptance command so an
+    unmet condition never recommends ``/request_acceptance``.
+    """
+    upload_url = _trusted_upload_page_url(evidence_url, repo, pr_number)
+    if not upload_url:
+        upload_url = fixed_upload_page_url(repo, pr_number, upload_public_base_url)
+    # While a runtime precondition blocks testing, never claim testing may
+    # begin now; show the block instead.
+    if blocked_hint:
+        lines = ["机器已经部署，但测试开始前需要先完成以下确认。"]
+        owner_text = _owner_mentions(machine_owners, mention=False)
+        if owner_text:
+            lines.append(f"本轮部署机器负责人：{owner_text}。")
+        lines.extend(_upload_link_lines(upload_url))
+        lines.extend(["", blocked_hint])
+        return "\n".join(lines)
+    lines = ["机器已经部署，现在可以开始测试。"]
+    owner_text = _owner_mentions(machine_owners, mention=False)
+    if owner_text:
+        lines.append(f"本轮部署机器负责人：{owner_text}。")
+    else:
+        lines.append("测试完成后由本轮部署机器的负责人提交验收。")
+    lines.append("请自行验证实际效果。")
+    lines.extend(_upload_link_lines(upload_url))
+    lines.extend(["", "测试完成后执行：", "`/request_acceptance`"])
+    return "\n".join(lines)
+
+
+def _acceptance_next_action(
+    *, acceptance_reviewers=None, reviewers_configured: bool = True,
+    upload_public_base_url: str = "", repo: str = "", pr_number: int = 0,
+    evidence_url: str = "", blocked_hint: str = "",
+    acceptance_pending: bool = True,
+) -> list[str]:
+    """Acceptance-required guidance with the reviewer and separate commands.
+
+    A confirmed runtime image mismatch, an unreachable machine or an
+    unconfirmed device identity always wins over the acceptance action: the
+    block suppresses ``/record_test`` entirely so an unmet precondition never
+    asks a reviewer to record a result. ``/record_test`` is only offered while
+    this round actually has a pending acceptance request, because that is the
+    only condition the command handler accepts.
+    """
+    upload_url = _trusted_upload_page_url(evidence_url, repo, pr_number)
+    if not upload_url:
+        upload_url = fixed_upload_page_url(repo, pr_number, upload_public_base_url)
+    lines: list[str] = ["机器已经部署，本轮测试也已完成，现在等待验收。"]
+    if blocked_hint:
+        lines.extend(["", blocked_hint])
+        lines.extend(_upload_link_lines(upload_url))
+        return lines
+    reviewers = _owner_mentions(acceptance_reviewers, mention=False)
+    if reviewers:
+        lines.extend(["", f"当前可验收账号：{reviewers}。", "请由上述验收人检查测试证据和实际部署效果，然后记录结果："])
+    elif not reviewers_configured:
         lines.extend([
             "",
-            "上传测试视频或图片是完全可选的，不影响验收；"
-            "把测试视频或图片上传到这个固定链接，供验收人检查实际开发效果：",
-            f"[上传测试视频或图片](<{evidence_url}>)",
+            "当前仓库还没有可用的验收账号，暂时无法验收。请联系仓库维护者配置验收账号。",
         ])
     else:
         lines.extend([
             "",
-            "上传测试视频或图片是完全可选的，不影响验收；"
-            "固定的 PR 上传链接会在公共上传入口恢复后显示在这里。",
+            "当前没有可用的验收账号，暂时无法验收。请联系仓库维护者检查验收账号。",
         ])
-    return "\n".join(lines)
+    if reviewers and acceptance_pending:
+        lines.extend(["", "`/record_test result=pass`", "`/record_test result=fail`"])
+    elif not acceptance_pending:
+        lines.extend([
+            "",
+            "本轮还没有提交验收申请；测试完成后，由本轮部署机器的负责人执行：",
+            "`/request_acceptance`",
+        ])
+    else:
+        lines.extend(["", "如需查询最新进度，执行：", "`/deploy_status`"])
+    lines.extend(_upload_link_lines(upload_url))
+    return lines
+
+
+def _review_required_next_action(*, head_change_note: str = "") -> list[str]:
+    lines: list[str] = []
+    if head_change_note:
+        lines.extend([head_change_note, ""])
+    lines.extend([
+        "当前提交还没有审核和镜像构建结果，现在还不能部署。",
+        "请由 PR 作者在本 PR 的评论中执行：",
+        "`/request_bot_review`",
+        "审核和镜像构建完成后，这里会列出可以部署的机器和对应命令。",
+        "如需查询最新进度，执行：",
+        "`/deploy_status`",
+    ])
+    return lines
+
+
+def _reviewing_next_action() -> list[str]:
+    return [
+        "当前提交正在审核并构建镜像，现在还不能部署。",
+        "请等待审核和镜像构建完成；暂时不需要重复提交命令。",
+        "如需查询最新进度，执行：",
+        "`/deploy_status`",
+    ]
+
+
+def _succeeded_next_action(
+    blocked_hint: str = "", *, is_test_pr: bool = False,
+) -> list[str]:
+    if blocked_hint:
+        # Acceptance passed, but a confirmed running-image mismatch (or an
+        # unconfirmed identity/uncertain result) still blocks merging.
+        return [
+            "验收已经通过，但本轮部署仍有一个待解决的问题：",
+            "",
+            blocked_hint,
+        ]
+    if is_test_pr:
+        return [
+            "本轮测试验收已经通过，部署完成。",
+            "测试验证已完成，无需合并。",
+            "如需确认最新状态，执行：",
+            "`/deploy_status`",
+        ]
+    return [
+        "本轮测试验收已经通过，部署完成。",
+        "现在不需要执行部署或测试命令；可以按仓库流程继续合并这个 PR。",
+        "如需确认最新状态，执行：",
+        "`/deploy_status`",
+    ]
+
+
+def _failed_next_action(
+    *, failed_stage: str = "", failure_detail: str = "",
+    retry_commands=None,
+) -> list[str]:
+    """Recovery guidance that only offers commands the handlers accept.
+
+    Acceptance failures must go through a new commit and `/request_bot_review`.
+    Deployment failures may only retry with the verified IPs supplied by the
+    caller; no historical address or placeholder is ever rendered.
+    """
+    commands = [
+        command for command in (retry_commands or [])
+        if isinstance(command, str) and command
+    ]
+    if failed_stage == "acceptance":
+        lines = ["本轮测试验收没有通过。"]
+        if failure_detail:
+            lines.append(f"失败原因：{_escape(failure_detail)}")
+        lines.extend([
+            "请先按失败原因修复问题，并提交新的 commit；新提交需要重新审核和构建。",
+            "提交新 commit 后由 PR 作者执行：",
+            "`/request_bot_review`",
+        ])
+    else:
+        lines = ["本次部署没有完成。"]
+        if failure_detail:
+            lines.append(f"失败原因：{_escape(failure_detail)}")
+        lines.append("请先按失败原因修复问题，并确认目标机器可以正常连接。")
+        if commands:
+            lines.extend([
+                "",
+                "当前验证可用的重新审批命令，请由对应机器负责人执行：",
+                *[f"`{command}`" for command in commands],
+                "",
+                "申请部署是可选申请步骤，不是审批前置条件；如需申请，由 PR 作者执行：",
+                "`/request_deploy`",
+            ])
+        else:
+            lines.append(
+                "当前没有通过验证的可用重新审批地址；请先修复机器配置，"
+                "或提交新 commit 后重新触发审核和构建。"
+            )
+    lines.extend(["", "如需查询最新状态，执行：", "`/deploy_status`"])
+    return lines
+
+
+def _approval_command_lines(
+    status: str, deployments, components, machine_groups,
+    approval_machine_scope: str | None, *,
+    review_valid: bool = True, policy_status=None,
+    blocked_hint: str = "",
+) -> list[str]:
+    """Approval commands for deploy-ready/deploy-requested, verified IPs only."""
+    if not review_valid:
+        return [
+            "当前提交的审核和镜像构建结果暂时无法确认，现在还不能审批部署。",
+            "请等待审核和镜像构建完成；需要重新触发时由 PR 作者执行：",
+            "`/request_bot_review`",
+            "",
+            "如需查询最新状态，执行：",
+            "`/deploy_status`",
+        ]
+    component_ids = {
+        item.get("component_id") for item in components or []
+        if isinstance(item, dict) and isinstance(item.get("component_id"), str)
+        and item.get("component_id")
+    }
+    if status == "deploy-requested":
+        deployed_ids = {
+            component_id
+            for deployment in deployments or []
+            if isinstance(deployment, dict) and deployment.get("phase") == "deployed"
+            for component_id in deployment.get("component_ids", [])
+            if isinstance(component_id, str) and component_id
+        }
+        component_ids -= deployed_ids
+    all_rows = _verified_approval_rows(machine_groups, component_ids)
+    scoped_alias = (
+        approval_machine_scope.strip()
+        if isinstance(approval_machine_scope, str) else None
+    )
+    aliases_by_ip: dict[str, set[str]] = {}
+    for row in all_rows:
+        aliases_by_ip.setdefault(row["ip"], set()).add(row["alias"])
+    rows = [
+        row for row in all_rows
+        if scoped_alias is None
+        or (row["alias"] == scoped_alias
+            and aliases_by_ip.get(row["ip"]) == {scoped_alias})
+    ]
+    if status == "deploy-ready":
+        lines = [
+            ("当前提交的代码审核和镜像构建都已完成；以下地址通过当前验证，可以审批。"
+             if rows else
+             "当前提交的代码审核和镜像构建已完成，但没有当前验证可用的审批地址，暂时不能审批。")
+        ]
+        lines.append(
+            "请由对应机器的负责人执行下方命令，不要自行改写命令中的机器。"
+            if rows else
+            "PR 作者可以选择申请部署；这是可选步骤，不是审批前置条件，申请命令："
+        )
+        if not rows:
+            lines.append("`/request_deploy`")
+    else:
+        lines = [
+            ("部署申请已经提交，现在等待对应机器负责人审批。"
+             if rows else
+             "部署申请已经提交，当前没有待审批的组件。"
+             if not component_ids else
+             "部署申请已经提交，但当前没有经过验证可用的审批地址；不要重复申请。")
+        ]
+    if rows and len({row["alias"] for row in rows}) > 1:
+        lines.append("有多台兼容机器，请先选择目标机器，再执行该机器对应的完整命令。")
+    full_machine_ids = set()
+    full_identity_missing = False
+    full_machine_aliases = {
+        row["alias"] for row in all_rows
+        if component_ids and component_ids.issubset(row["component_ids"])
+        and (scoped_alias is None
+             or aliases_by_ip.get(row["ip"]) == {row["alias"]})
+    }
+    seen = set()
+    for row in rows:
+        command = f"/approve_deploy machine={row['ip']}"
+        if command in seen:
+            continue
+        seen.add(command)
+        if component_ids and component_ids.issubset(row["component_ids"]):
+            if row["physical_id"]:
+                full_machine_ids.add(row["physical_id"])
+            else:
+                full_identity_missing = True
+        labels = []
+        component_map = {
+            item.get("component_id"): item for item in components or []
+            if isinstance(item, dict)
+        }
+        for component_id in sorted(row["component_ids"]):
+            label = _runtime_component_label(component_map.get(component_id, {}))
+            if label:
+                labels.append(_escape(label))
+        lines.extend([
+            "",
+            f"- `{_escape(row['alias'])}`（`{_escape(row['ip'])}`）"
+            + (f" · {_escape(row['label'])}" if row["label"] else ""),
+            f"  负责人：{_owner_label(row['owners'], mention=False)}",
+            f"  兼容组件：{'、'.join(labels) or '当前适配组件'}",
+            f"  `{command}`",
+        ])
+    if not seen and not component_ids:
+        if status != "deploy-requested":
+            lines.extend([
+                "",
+                "当前没有可确认的待部署组件，暂时不能生成审批命令。",
+                "如需查询最新状态，执行：",
+                "`/deploy_status`",
+            ])
+        else:
+            lines.extend(["", "如需查询最新进度，执行：", "`/deploy_status`"])
+    elif not seen:
+        if isinstance(policy_status, dict) and policy_status.get("authorized") is not True:
+            lines.extend(["", "当前仓库机器授权不可用，暂时不能执行机器审批。"])
+        elif (isinstance(policy_status, dict)
+              and policy_status.get("machines_configured") is not True):
+            lines.extend(["", "当前仓库没有有效的授权机器配置，暂时不能执行机器审批。"])
+        else:
+            lines.extend([
+                "",
+                "当前没有 Agent Core 已确认可用且具备当前仓库授权、机器身份和组件兼容性的地址，"
+                "暂时没有可执行的审批命令。",
+            ])
+        if blocked_hint:
+            lines.extend(["", blocked_hint])
+        unavailable = _unavailability_lines(machine_groups)
+        if unavailable:
+            lines.extend(["", "机器连通性与阻塞原因：", *unavailable])
+        lines.extend(["", "如需查询最新机器状态，执行：", "`/deploy_status`"])
+    elif status == "deploy-requested":
+        lines.extend([
+            "",
+            "审批完成后等待 Summary 更新；不要重复审批。",
+            "如需查询最新进度，执行：",
+            "`/deploy_status`",
+        ])
+    if status == "deploy-ready" and rows:
+        lines.extend(["", "可选申请（不是审批前置条件）：", "`/request_deploy`"])
+        if (len(full_machine_ids) == 1 and not full_identity_missing
+                and (scoped_alias is None
+                     or full_machine_aliases == {scoped_alias})):
+            lines.extend([
+                "",
+                "只有一台机器完整兼容所有待部署组件，也可以直接执行：",
+                "`/approve_deploy`",
+            ])
+        lines.extend(["", "如需查询最新机器状态，执行：", "`/deploy_status`"])
+    return lines
+
+
+def stage_next_action_lines(
+    status: str, *, repo: str = "", pr_number: int = 0,
+    upload_public_base_url: str = "", machine_owners=None,
+    acceptance_reviewers=None, reviewers_configured: bool = True,
+    acceptance_pending: bool = False, evidence_url: str = "",
+    blocked_hint: str = "", deployments=None, components=None,
+    machine_groups=None, approval_machine_scope=None, attempt=None,
+    outcome_uncertain: bool = False, review_valid: bool = True,
+    policy_status=None, head_change_note: str = "",
+    failed_stage: str = "", failure_detail: str = "",
+    retry_commands=None, test_only: bool = False,
+) -> list[str]:
+    """Single source of next-step guidance for the whole lifecycle.
+
+    Every lifecycle status resolves to executable guidance; no status returns
+    an empty list. Commands are always rendered on their own backticked line,
+    and only verified, current addresses are ever offered. ``blocked_hint``
+    carries an abnormal sub-state (image drift, unreachable machine, missing
+    authorization, unconfirmed identity) so no unmet precondition recommends a
+    command that would be rejected.
+    """
+    if status == "acceptance-required" or (status == "testing" and acceptance_pending):
+        return _acceptance_next_action(
+            acceptance_reviewers=acceptance_reviewers,
+            reviewers_configured=reviewers_configured,
+            upload_public_base_url=upload_public_base_url,
+            repo=repo, pr_number=pr_number, evidence_url=evidence_url,
+            blocked_hint=blocked_hint,
+            # The acceptance-required status itself means this round's
+            # acceptance request is pending; only a bare testing stage can
+            # reach here without one.
+            acceptance_pending=(status == "acceptance-required" or acceptance_pending),
+        )
+    if status == "testing":
+        return _testing_next_action(
+            False, evidence_url, repo=repo, pr_number=pr_number,
+            upload_public_base_url=upload_public_base_url,
+            machine_owners=machine_owners, blocked_hint=blocked_hint,
+        ).split("\n")
+    if status == "review-required":
+        return _review_required_next_action(head_change_note=head_change_note)
+    if status == "reviewing":
+        return _reviewing_next_action()
+    if status in {"deploy-ready", "deploy-requested"}:
+        return _approval_command_lines(
+            status, deployments, components, machine_groups,
+            approval_machine_scope,
+            review_valid=review_valid, policy_status=policy_status,
+            blocked_hint=blocked_hint,
+        )
+    if status == "deploying":
+        command_groups = machine_groups
+        if isinstance(approval_machine_scope, str):
+            scoped_alias = approval_machine_scope.strip()
+            command_groups = [
+                group for group in machine_groups
+                if isinstance(group, dict) and _machine_alias(group) == scoped_alias
+            ] if isinstance(machine_groups, list) else []
+        return _deploying_next_action(
+            deployments, components, attempt, machine_groups=command_groups,
+            outcome_uncertain=outcome_uncertain,
+        )
+    if status == "succeeded":
+        return _succeeded_next_action(blocked_hint=blocked_hint, is_test_pr=test_only)
+    if status == "failed":
+        return _failed_next_action(
+            failed_stage=failed_stage, failure_detail=failure_detail,
+            retry_commands=retry_commands,
+        )
+    return [
+        "当前流程状态暂时无法确认，因此不能安全生成下一步操作。",
+        "如需查询当前状态，执行：",
+        "`/deploy_status`",
+    ]
 
 def _deploying_next_action(
     deployments, components, attempt=None, *, machine_groups=None,
@@ -1567,14 +2048,18 @@ def _deploying_next_action(
     if outcome_uncertain:
         lines.extend([
             "",
-            "部署结果还在等待自动检查确认。机器正在部署，不需要重复审批或重复提交部署命令，"
-            "确认之前请等待本 Summary 更新。",
+            "部署正在进行，但结果还在等待自动检查确认；不要重复提交审批。",
+            "请等待 PR Summary 显示部署结果，不需要重复提交部署命令。",
+            "如需查询最新结果，执行：",
+            "`/deploy_status`",
         ])
     else:
         lines.extend([
             "",
-            "机器正在部署，不需要重复审批。现在不需要执行任何命令，请等待部署结果，"
-            "不要重复提交部署命令。",
+            "部署正在进行，请等待完成，不要重复提交审批。",
+            "请等待 PR Summary 显示部署结果，不需要重复提交部署命令。",
+            "如需查询最新进度，执行：",
+            "`/deploy_status`",
         ])
     return lines
 
@@ -1622,9 +2107,7 @@ def review_required(
         "",
         f"### {NEXT_ACTION_TITLE}",
         "",
-        "当前提交还没有审核和镜像构建结果，现在还不能部署。",
-        "请由 PR 作者在本 PR 的评论中执行 `/request_bot_review` 触发审核和镜像构建。",
-        "审核和镜像构建完成后，这里会列出可以部署的机器和对应命令。",
+        *_review_required_next_action(),
         "",
         "### 部署进度",
         "",
@@ -1650,9 +2133,7 @@ def reviewing(
         "",
         f"### {NEXT_ACTION_TITLE}",
         "",
-        "当前提交正在审核并构建镜像，现在还不能部署。",
-        "请等待审核和镜像构建完成，完成后这里会列出可以部署的机器和对应命令。",
-        "暂时不需要执行任何命令。",
+        *_reviewing_next_action(),
     ])
 
 
@@ -1663,6 +2144,7 @@ def deploy_ready(
     machine_groups: list[dict] | None = None,
     components: list[dict] | None = None,
     approval_machine_scope: str | None = None,
+    *, direct_approved: bool = False,
 ) -> str:
     build_rows = builds if isinstance(builds, list) else []
     builds_passed = bool(build_rows) and all(
@@ -1679,93 +2161,30 @@ def deploy_ready(
         and evidence.get("resolved_head_sha") == head_sha
     )
     approval_evidence_ready = builds_passed and review_passed
-    deployable_ids = {
-        component.get("component_id") for component in components or []
-        if isinstance(component, dict) and isinstance(component.get("component_id"), str)
-        and component.get("component_id")
-    }
-    if not deployable_ids:
-        deployable_ids = {
-            _record_value(build, "component_id") for build in build_rows
+    deployable_components = [
+        component for component in components or [] if isinstance(component, dict)
+    ]
+    if not any(
+        isinstance(component.get("component_id"), str) and component.get("component_id")
+        for component in deployable_components
+    ):
+        # Fall back to the deployed build rows so the approval commands still
+        # cover exactly the components this HEAD was built for.
+        deployable_components = [
+            {
+                "component_id": _record_value(build, "component_id"),
+                "target": _record_value(build, "target", default=""),
+                "variant": _record_value(build, "variant", default=""),
+                "driver_path": _record_value(build, "driver_path", default=""),
+            }
+            for build in build_rows
             if _field_flag(build, "success") is True
             and _field_flag(build, "deployable") is True
             and isinstance(_record_value(build, "component_id"), str)
             and _record_value(build, "component_id")
-        }
-    commands = []
-    full_machine_ids = set()
+        ]
     group_rows = [group for group in (machine_groups or [])
                   if isinstance(group, dict)]
-    scoped_alias = (
-        approval_machine_scope.strip()
-        if isinstance(approval_machine_scope, str) else None
-    )
-    unavailable_machine_lines = _unavailability_lines(group_rows)
-    if approval_evidence_ready:
-        endpoint_rows = []
-        full_machine_identity_missing = False
-        component_by_id = {
-            item.get("component_id"): item for item in components or []
-            if isinstance(item, dict)
-            and isinstance(item.get("component_id"), str)
-        }
-        for group in group_rows:
-            alias = _machine_alias(group) or "机器"
-            physical_id = _physical_machine_key(group)
-            owners = _owner_names({}, {}, group)
-            for endpoint in _verified_endpoints_for_machine(group):
-                compatible_ids = deployable_ids.intersection(endpoint["component_ids"])
-                if not compatible_ids:
-                    continue
-                labels = [
-                    _runtime_component_label(component_by_id[component_id])
-                    if component_id in component_by_id else "组件名称暂不可用"
-                    for component_id in sorted(compatible_ids)
-                ]
-                endpoint_rows.append({
-                    "alias": alias,
-                    "physical_id": physical_id,
-                    "owners": owners,
-                    "ip": endpoint["ip"],
-                    "label": endpoint["label"],
-                    "component_ids": compatible_ids,
-                    "component_text": "、".join(
-                        _escape(label) for label in labels if label
-                    ),
-                })
-
-        ip_owners = {}
-        ip_aliases = {}
-        for row in endpoint_rows:
-            ip_owners.setdefault(row["ip"], set()).add(row["physical_id"] or row["alias"])
-            ip_aliases.setdefault(row["ip"], set()).add(row["alias"])
-        seen_commands = set()
-        full_machine_aliases = set()
-        for row in endpoint_rows:
-            if len(ip_owners[row["ip"]]) != 1:
-                continue
-            if (scoped_alias is not None
-                    and ip_aliases.get(row["ip"]) != {row["alias"]}):
-                continue
-            if deployable_ids.issubset(row["component_ids"]):
-                full_machine_aliases.add(row["alias"])
-                if row["physical_id"]:
-                    full_machine_ids.add(row["physical_id"])
-                else:
-                    full_machine_identity_missing = True
-            if scoped_alias is not None and row["alias"] != scoped_alias:
-                continue
-            command = f"/approve_deploy machine={row['ip']}"
-            if command in seen_commands:
-                continue
-            seen_commands.add(command)
-            commands.append(
-                f"- `{_escape(row['alias'])}`（`{_escape(row['ip'])}`）"
-                + (f" · {_escape(row['label'])}" if row["label"] else "")
-                + f"\n  负责人：{_owner_label(row['owners'], mention=False)}"
-                + f"\n  兼容组件：{row['component_text']}\n  `{command}`"
-            )
-
     lines = [
         BOT_MARKER,
         lifecycle_marker(repo, pr_number),
@@ -1777,63 +2196,17 @@ def deploy_ready(
         "",
         "### Workflow",
         "",
-        _workflow_lines("deploy-ready"),
+        _workflow_lines("deploy-ready", direct_approved=direct_approved),
         "",
         f"### {NEXT_ACTION_TITLE}",
         "",
-        (("当前提交的代码审核和镜像构建都已完成；以下机器通过了当前检查，可以审批。"
-          if commands else
-          "当前提交的代码审核和镜像构建已经完成，但没有当前验证可用的机器，暂时不能执行审批。")
-         if approval_evidence_ready else
-         "当前提交的代码审核或镜像构建还没有完成，现在还不能部署。"),
+        *stage_next_action_lines(
+            "deploy-ready", machine_groups=group_rows,
+            components=deployable_components,
+            approval_machine_scope=approval_machine_scope,
+            review_valid=approval_evidence_ready,
+        ),
     ]
-    if commands:
-        lines.extend([
-            "",
-            "请由对应机器的负责人在本 PR 的评论中执行该机器的命令：",
-            "",
-            *commands,
-            "",
-            _MACHINE_SELECTOR_NOTE,
-        ])
-        if (len(full_machine_ids) == 1 and not full_machine_identity_missing
-                and approval_evidence_ready
-                and (scoped_alias is None
-                     or full_machine_aliases == {scoped_alias})):
-            lines.extend([
-                "",
-                "只有一台机器完整兼容所有组件，也可以直接执行 `/approve_deploy`。",
-            ])
-        lines.extend([
-            "",
-            "`/request_deploy` 是可选的；不执行也可以直接按上面的命令部署。",
-        ])
-    elif approval_evidence_ready:
-        lines.extend([
-            "",
-            ("当前没有经过身份、仓库授权、组件兼容和 Agent Core 可用性验证的机器，暂时无法部署。"
-             if group_rows else
-             "本节尚未收到机器验证结果；只执行 PR Summary 中由服务实时验证后列出的 IP 命令。"
-             "如果没有已验证命令，当前暂不能部署。"),
-            "确认前不要使用 alias、主 IP 或其他未验证地址。",
-            "PR 作者可以选择执行 `/request_deploy`；这是可选步骤，不是审批前置条件。",
-            "可执行 `/deploy_status` 查询最新机器状态。",
-        ])
-    else:
-        lines.extend([
-            "",
-            "审核或镜像构建还没有完成，这里还不会列出部署命令。",
-            "请等待本 Summary 更新，暂时不需要执行任何命令。",
-        ])
-    if unavailable_machine_lines:
-        lines.extend([
-            "",
-            "机器连通性与阻塞原因：",
-            *unavailable_machine_lines,
-            ("上方命令仅使用 Agent Core 已验证可用的 IP；不可达或未验证的地址不会生成命令。"
-             if commands else
-             "目前没有经过 Agent Core 验证的可用 IP，因此没有可执行审批命令。"),
-        ])
     lines.extend(["", "### 构建结果", "", _build_table(builds, components)])
     return _lifecycle_body(lines)
 
@@ -2493,6 +2866,7 @@ def deploy_requested(
     runtime_machine_groups=None,
     mention_owners: bool = False,
     approval_machine_scope: str | None = None,
+    direct_approved: bool = False,
 ) -> str:
     """Render a repository-scoped lifecycle with physical and authorized machines."""
     if (not isinstance(display_status, str)
@@ -2534,53 +2908,7 @@ def deploy_requested(
     }
     remaining_component_ids = component_ids - deployed_component_ids
 
-    compatible_states = []
     unavailable_machine_lines = _unavailability_lines(group_rows)
-    full_machine_ids = set()
-    full_machine_identity_missing = False
-    for group in group_rows:
-        alias = _machine_alias(group) or "机器"
-        physical_id = _physical_machine_key(group)
-        owners = _owner_names({}, {}, group)
-        for endpoint in _verified_endpoints_for_machine(group):
-            compatible_ids = remaining_component_ids.intersection(
-                endpoint["component_ids"],
-            )
-            if not compatible_ids:
-                continue
-            compatible_states.append({
-                "alias": alias,
-                "ip": endpoint["ip"],
-                "endpoint_label": endpoint["label"],
-                "group": {"component_ids": compatible_ids},
-                "owners": owners,
-                "physical_id": physical_id,
-            })
-    ip_owners = {}
-    ip_aliases = {}
-    for state in compatible_states:
-        ip_owners.setdefault(state["ip"], set()).add(
-            state["physical_id"] or state["alias"].casefold(),
-        )
-        ip_aliases.setdefault(state["ip"], set()).add(state["alias"])
-    compatible_states = [
-        state for state in compatible_states
-        if len(ip_owners.get(state["ip"], set())) == 1
-    ]
-    for state in compatible_states:
-        if (remaining_component_ids
-                and remaining_component_ids.issubset(state["group"]["component_ids"])):
-            if state["physical_id"]:
-                full_machine_ids.add(state["physical_id"])
-            else:
-                full_machine_identity_missing = True
-    compatible_states.sort(
-        key=lambda item: (item["alias"].casefold(), item["ip"]),
-    )
-    component_by_id = {
-        item.get("component_id"): item for item in components
-        if isinstance(item, dict) and isinstance(item.get("component_id"), str)
-    }
     lines = [
         BOT_MARKER,
         lifecycle_marker(repo, pr_number),
@@ -2592,12 +2920,11 @@ def deploy_requested(
         "",
         "### Workflow",
         "",
-        _workflow_lines(display_status),
+        _workflow_lines(display_status, direct_approved=direct_approved),
         "",
         f"### {NEXT_ACTION_TITLE}",
         "",
     ]
-    seen_commands = set()
     if display_status == "deploying":
         lines.extend(_deploying_next_action(
             deployments, components, attempt,
@@ -2613,75 +2940,29 @@ def deploy_requested(
                 )
             ),
         ))
+        seen_commands = set()
     else:
-        lines.append("部署申请已经提交，现在等待对应机器的负责人审批。")
-        pending_lines = []
-        for state in compatible_states:
-            alias = state["alias"]
-            if (scoped_alias is not None
-                    and (alias != scoped_alias
-                         or ip_aliases.get(state["ip"]) != {alias})):
-                continue
-            selector = _canonical_ip(state["ip"])
-            if not selector:
-                continue
-            command = f"/approve_deploy machine={selector}"
-            if command in seen_commands:
-                continue
-            seen_commands.add(command)
-            group = state["group"] if isinstance(state["group"], dict) else {}
-            ids = _record_value(group, "component_ids", default=[])
-            if not isinstance(ids, (list, tuple, set)):
-                ids = []
-            ids = sorted({
-                component_id for component_id in ids
-                if isinstance(component_id, str) and component_id
-            })
-            component_labels = [
-                _runtime_component_label(component_by_id[component_id])
-                if component_id in component_by_id else "组件名称暂不可用"
-                for component_id in ids
-            ]
-            component_text = "、".join(
-                _escape(label) for label in component_labels if label
-            ) or "当前适配组件"
-            owner_text = _owner_label(
-                state["owners"],
-                mention=bool(mention_owners),
+        approval_lines = _approval_command_lines(
+            "deploy-requested", deployments, components, group_rows,
+            approval_machine_scope,
+        )
+        lines.extend(approval_lines)
+        seen_commands = {
+            match.group(0)
+            for line in approval_lines
+            for match in re.finditer(
+                r"/approve_deploy machine=[A-Za-z0-9_.-]{1,128}", line,
             )
-            pending_lines.append(
-                f"- `{_escape(alias)}`（`{_escape(state['ip'])}`）"
-                + (f" · {_escape(state['endpoint_label'])}"
-                   if state["endpoint_label"] else "")
-                + "\n"
-                f"  负责审批：{owner_text}\n"
-                f"  兼容组件：{component_text}\n"
-                f"  审批命令：`{command}`"
-            )
-        if pending_lines:
-            lines.extend(["", "等待下列机器的负责人审批：", "", *pending_lines])
-        if not seen_commands:
-            lines.append(
-                ("当前没有 Agent Core 已确认可用且具备仓库授权、机器身份和组件兼容性的已验证地址，"
-                 "暂时没有可执行的审批命令。请等待状态同步后刷新本 Summary。"
-                 if group_rows else
-                 "本节尚未收到机器验证结果；只执行 PR Summary 中由服务实时验证后列出的 IP 命令。"
-                 "如果没有已验证命令，当前暂不能审批。")
-            )
-        else:
-            lines.extend([
-                "",
-                "审批完成后本 Summary 会自动更新为部署进度；审批前不需要其他操作。",
-            ])
+        }
 
-    if display_status != "deploying" and unavailable_machine_lines:
+    # The no-row case already lists the blocking reasons inside the unified
+    # next-action guidance; only add the details when verified commands exist.
+    if display_status != "deploying" and unavailable_machine_lines and seen_commands:
         lines.extend([
             "",
             "机器连通性与阻塞原因：",
             *unavailable_machine_lines,
-            ("上方命令仅使用 Agent Core 已验证可用的 IP；不可达或未验证的地址不会生成命令。"
-             if seen_commands else
-             "目前没有经过 Agent Core 验证的可用 IP，因此没有可执行审批命令。"),
+            "上方命令仅使用 Agent Core 已验证可用的 IP；不可达或未验证的地址不会生成命令。",
         ])
 
     notes = []
@@ -2734,48 +3015,31 @@ def testing(
     acceptance_reviewers_configured: bool = True,
     acceptance_reviewers: list[str] | None = None,
     evidence_url: str = "",
+    upload_public_base_url: str = "",
+    machine_owners: list[str] | None = None,
+    blocked_hint: str = "",
+    cos_log_download_url: str = "",
+    direct_approved: bool = False,
+    runtime_blocked: bool = False,
 ) -> str:
+    # The blocked hint is the single authority: any pending precondition
+    # implies the Workflow must not advertise step 7/8 as Next. Callers may
+    # not have to pass ``runtime_blocked`` separately.
+    runtime_blocked = runtime_blocked or bool(blocked_hint)
     if acceptance_pending:
-        reviewers = [name.strip() for name in acceptance_reviewers or []
-                     if isinstance(name, str)
-                     and re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}", name.strip())]
-        if reviewers:
-            waiting_for = "、".join(f"@{_escape(name)}" for name in reviewers)
-            next_action = [
-                f"机器已经部署，本轮测试也已完成，现在等待验收：{waiting_for}。",
-                "请由上述验收人检查本 Summary 中的测试证据和实际部署效果，然后再记录结果：",
-                "`/record_test result=pass`（通过）或 `/record_test result=fail`（不通过）。",
-                "在验收人记录结果之前，PR 作者不需要执行其他命令。",
-            ]
-        else:
-            if not acceptance_reviewers_configured:
-                reason = (
-                    "机器已经部署，本轮测试也已完成；但当前仓库还没有可用的验收账号，"
-                    "暂时无法验收。请联系仓库维护者配置验收账号。"
-                )
-            else:
-                reason = (
-                    "机器已经部署，本轮测试也已完成；但当前没有可用的验收账号，"
-                    "暂时无法验收。请联系仓库维护者检查验收账号。"
-                )
-            next_action = [reason]
-        upload_url = _trusted_upload_page_url(evidence_url, repo, pr_number)
-        if not upload_url:
-            upload_url = _configured_upload_page_url(repo, pr_number)
-        if upload_url:
-            next_action.extend([
-                "",
-                f"如需补充测试视频或图片，可随时[上传测试视频或图片](<{upload_url}>)；上传完全可选，不影响验收。",
-            ])
-        else:
-            next_action.extend([
-                "",
-                "如需补充测试视频或图片，上传完全可选，不影响验收；"
-                "固定的 PR 上传链接会在公共上传入口恢复后显示在这里。",
-            ])
+        next_action = _acceptance_next_action(
+            acceptance_reviewers=acceptance_reviewers,
+            reviewers_configured=acceptance_reviewers_configured,
+            upload_public_base_url=upload_public_base_url,
+            repo=repo, pr_number=pr_number, evidence_url=evidence_url,
+            blocked_hint=blocked_hint,
+            acceptance_pending=True,
+        )
     else:
         next_action = _testing_next_action(
             evidence_complete, evidence_url, repo=repo, pr_number=pr_number,
+            upload_public_base_url=upload_public_base_url,
+            machine_owners=machine_owners, blocked_hint=blocked_hint,
         ).split("\n")
     lines = [
         BOT_MARKER,
@@ -2793,12 +3057,21 @@ def testing(
             "testing", evidence_complete=evidence_complete,
             deployments_complete=deployments_complete,
             record_test_complete=record_test_complete,
+            direct_approved=direct_approved,
+            runtime_blocked=runtime_blocked,
         ),
         "",
         f"### {NEXT_ACTION_TITLE}",
         "",
         *next_action,
     ]
+    if cos_log_download_url:
+        lines.extend([
+            "",
+            "### 部署日志",
+            "",
+            f"[下载本轮部署日志](<{cos_log_download_url}>)",
+        ])
     return _lifecycle_body(lines)
 
 
@@ -2810,6 +3083,9 @@ def succeeded_comment(
     components: list[dict] | None = None,
     machine_groups: list[dict] | None = None,
     last_lifecycle_event: str = "",
+    blocked_hint: str = "",
+    is_test_pr: bool = False,
+    direct_approved: bool = False,
 ) -> str:
     lines = [
         BOT_MARKER,
@@ -2821,12 +3097,11 @@ def succeeded_comment(
         "",
         "### Workflow",
         "",
-        _workflow_lines("succeeded"),
+        _workflow_lines("succeeded", direct_approved=direct_approved),
         "",
         f"### {NEXT_ACTION_TITLE}",
         "",
-        "本轮验收已经通过，部署完成。",
-        "现在不需要执行部署或测试命令；可以按仓库流程继续合并这个 PR。",
+        *_succeeded_next_action(blocked_hint=blocked_hint, is_test_pr=is_test_pr),
         "",
     ]
     lines.extend(_cos_evidence_block(cos_object_key, cos_bundle_sha256, cos_bundle_size, cos_download_url))
@@ -2843,6 +3118,8 @@ def failed_comment(
     machine_groups: list[dict] | None = None,
     attempt: dict | None = None,
     failed_stage: str = "",
+    retry_commands=None,
+    direct_approved: bool = False,
 ) -> str:
     lines = [
         BOT_MARKER,
@@ -2854,32 +3131,22 @@ def failed_comment(
         "",
         "### Workflow",
         "",
-        _workflow_lines("failed", failed_stage=failed_stage),
+        _workflow_lines(
+            "failed", failed_stage=failed_stage, direct_approved=direct_approved,
+        ),
         "",
         f"### {NEXT_ACTION_TITLE}",
         "",
-        ("本轮验收没有通过。" if failed_stage == "acceptance"
-         else "本次部署没有完成。"),
+        *_failed_next_action(
+            failed_stage=failed_stage,
+            failure_detail=(
+                error if error else
+                "验收人记录的结果为不通过。"
+                if failed_stage == "acceptance" else ""
+            ),
+            retry_commands=retry_commands,
+        ),
     ]
-    if error:
-        lines.append(f"**失败原因：** {_escape(error)}")
-    elif failed_stage == "acceptance":
-        lines.append("**失败原因：** 验收人记录的结果为不通过。")
-    lines.append("")
-    if failed_stage == "acceptance":
-        lines.extend([
-            "请先按上面的失败原因修复问题；修复后需要重新部署并重新测试，"
-            "再由验收人重新记录结果。",
-            "重新部署时仅使用 PR Summary 中实际列出的已验证机器审批命令；"
-            "`/request_deploy` 是可选步骤。若没有可执行命令，请先修复机器配置或重新触发审核和构建。",
-        ])
-    else:
-        lines.extend([
-            "请先按上面的失败原因修复问题，并确认目标机器可以正常读取。",
-            "如果 PR Summary 列出了已验证的兼容机器命令，由对应负责人按该命令重试；"
-            "`/request_deploy` 是可选步骤。没有可执行命令时，请先修复机器配置或重新触发审核和构建。",
-        ])
-    lines.append("在重新部署之前，不需要执行其他命令。")
     lines.extend(_cos_evidence_block(cos_object_key, cos_bundle_sha256, cos_bundle_size, cos_download_url))
     if deployments:
         lines.extend(["", "### 部署进度", "", _deployment_table(
@@ -2910,9 +3177,11 @@ def superseded_comment(
         "",
         f"### {NEXT_ACTION_TITLE}",
         "",
-        "当前提交已经更新，之前提交的审核、镜像和部署审批都不能再使用。",
-        "请由 PR 作者在本 PR 的评论中执行 `/request_bot_review` 触发新提交的审核和镜像构建。",
-        "审核和镜像构建完成后，这里会列出可以部署的机器和对应命令。",
+        *_review_required_next_action(
+            head_change_note=(
+                "当前提交已经更新，之前提交的审核、镜像和部署审批都不能再使用。"
+            ),
+        ),
         "",
     ])
 
@@ -2924,6 +3193,7 @@ def uncertain_comment(
     components: list[dict] | None = None,
     machine_groups: list[dict] | None = None,
     attempt: dict | None = None,
+    direct_approved: bool = False,
 ) -> str:
     lines = [
         BOT_MARKER,
@@ -2937,13 +3207,13 @@ def uncertain_comment(
         "",
         "### Workflow",
         "",
-        _workflow_lines("deploying"),
+        _workflow_lines("deploying", direct_approved=direct_approved),
         "",
         f"### {NEXT_ACTION_TITLE}",
         "",
-        *_deploying_next_action(
-            deployments, components, attempt, machine_groups=machine_groups,
-            outcome_uncertain=True,
+        *_status_next_action(
+            "deploying", deployments, components, machine_groups, attempt,
+            repo=repo, pr_number=pr_number, outcome_uncertain=True,
         ),
     ]
     if deployments:
@@ -2956,153 +3226,28 @@ def uncertain_comment(
 def _status_next_action(
     status: str, deployments, components, machine_groups, attempt,
     approval_machine_scope: str | None = None,
+    *, repo: str = "", pr_number: int = 0, upload_public_base_url: str = "",
+    machine_owners=None, acceptance_reviewers=None,
+    reviewers_configured: bool = True, acceptance_pending: bool = False,
+    evidence_url: str = "", blocked_hint: str = "",
+    review_valid: bool = True, policy_status=None,
+    outcome_uncertain: bool = False,
 ) -> list[str]:
-    """Render only actions valid for the supplied trusted lifecycle status."""
-    if status == "review-required":
-        return [
-            "当前提交还没有审核和镜像构建结果，现在还不能部署。",
-            "请由 PR 作者在本 PR 的评论中执行 `/request_bot_review` 触发审核和镜像构建。",
-            "审核和镜像构建完成后，这里会列出可以部署的机器和对应命令。",
-        ]
-    if status == "reviewing":
-        return [
-            "当前提交正在审核并构建镜像，现在还不能部署。",
-            "请等待审核和镜像构建完成；暂时不需要执行任何命令。",
-        ]
-    if status in {"deploy-ready", "deploy-requested"}:
-        component_ids = {
-            item.get("component_id") for item in components or []
-            if isinstance(item, dict) and isinstance(item.get("component_id"), str)
-            and item.get("component_id")
-        }
-        if status == "deploy-requested":
-            deployed_ids = {
-                component_id
-                for deployment in deployments or []
-                if isinstance(deployment, dict) and deployment.get("phase") == "deployed"
-                for component_id in deployment.get("component_ids", [])
-                if isinstance(component_id, str) and component_id
-            }
-            component_ids -= deployed_ids
-        all_rows = _verified_approval_rows(machine_groups, component_ids)
-        scoped_alias = (
-            approval_machine_scope.strip()
-            if isinstance(approval_machine_scope, str) else None
-        )
-        aliases_by_ip: dict[str, set[str]] = {}
-        for row in all_rows:
-            aliases_by_ip.setdefault(row["ip"], set()).add(row["alias"])
-        rows = [
-            row for row in all_rows
-            if scoped_alias is None
-            or (row["alias"] == scoped_alias
-                and aliases_by_ip.get(row["ip"]) == {scoped_alias})
-        ]
-        if status == "deploy-ready":
-            lines = [
-                ("当前提交的代码审核和镜像构建都已完成；以下地址通过当前验证，可以审批。"
-                 if rows else
-                 "当前提交的代码审核和镜像构建已完成，但没有当前验证可用的审批地址，暂时不能审批。")
-            ]
-            lines.append(
-                "`/request_deploy` 是可选步骤，不是审批前置条件；可以直接执行下方已验证 IP 命令。"
-                if rows else
-                "PR 作者可以选择执行 `/request_deploy`；这是可选步骤，不是审批前置条件。"
-            )
-            mention_owners = False
-        else:
-            lines = [
-                ("部署申请已经提交，现在等待对应机器负责人审批。"
-                 if rows else
-                 "部署申请已经提交，但当前没有经过验证可用的审批地址；不要重复申请。")
-            ]
-            mention_owners = False
-        full_machine_ids = set()
-        full_identity_missing = False
-        full_machine_aliases = {
-            row["alias"] for row in all_rows
-            if component_ids and component_ids.issubset(row["component_ids"])
-            and (scoped_alias is None
-                 or aliases_by_ip.get(row["ip"]) == {row["alias"]})
-        }
-        seen = set()
-        for row in rows:
-            command = f"/approve_deploy machine={row['ip']}"
-            if command in seen:
-                continue
-            seen.add(command)
-            if component_ids and component_ids.issubset(row["component_ids"]):
-                if row["physical_id"]:
-                    full_machine_ids.add(row["physical_id"])
-                else:
-                    full_identity_missing = True
-            labels = []
-            component_map = {
-                item.get("component_id"): item for item in components or []
-                if isinstance(item, dict)
-            }
-            for component_id in sorted(row["component_ids"]):
-                label = _runtime_component_label(component_map.get(component_id, {}))
-                if label:
-                    labels.append(_escape(label))
-            lines.extend([
-                "",
-                f"- `{_escape(row['alias'])}`（`{_escape(row['ip'])}`）"
-                + (f" · {_escape(row['label'])}" if row["label"] else ""),
-                f"  负责人：{_owner_label(row['owners'], mention=mention_owners)}",
-                f"  兼容组件：{'、'.join(labels) or '当前适配组件'}",
-                f"  `{command}`",
-            ])
-        if not seen and not component_ids:
-            lines.extend(["", "所有需要的组件都已部署，无需再次审批。"])
-        elif not seen:
-            lines.extend([
-                "",
-                "当前没有 Agent Core 已确认可用且具备当前仓库授权、机器身份和组件兼容性的地址，"
-                "暂时没有可执行的审批命令。",
-            ])
-            lines.extend(_unavailability_lines(machine_groups))
-            lines.append("可执行 `/deploy_status` 查询最新机器状态。")
-        elif status == "deploy-requested":
-            lines.extend(["", "审批完成后等待 Summary 更新；不要重复审批。"])
-        if (status == "deploy-ready" and len(full_machine_ids) == 1
-                and not full_identity_missing
-                and (scoped_alias is None
-                     or full_machine_aliases == {scoped_alias})):
-            lines.extend(["", "只有一台机器完整兼容所有待部署组件，也可以直接执行 `/approve_deploy`。"])
-        return lines
-    if status == "deploying":
-        command_groups = machine_groups
-        if isinstance(approval_machine_scope, str):
-            scoped_alias = approval_machine_scope.strip()
-            command_groups = [
-                group for group in machine_groups
-                if isinstance(group, dict) and _machine_alias(group) == scoped_alias
-            ] if isinstance(machine_groups, list) else []
-        return _deploying_next_action(
-            deployments, components, attempt, machine_groups=command_groups,
-        )
-    if status == "testing":
-        return [
-            "机器已经部署，现在可以开始测试。",
-            "测试视频或图片可以选传；测试完成后执行 `/request_acceptance` 申请验收。",
-        ]
-    if status == "acceptance-required":
-        return [
-            "机器已经部署，本轮测试也已完成，现在等待当前仓库配置的验收人。",
-            "请由验收人执行 `/record_test result=pass` 或 `/record_test result=fail`。",
-        ]
-    if status == "succeeded":
-        return [
-            "本轮测试验收已经通过，部署完成。",
-            "现在不需要执行部署或测试命令；可以按仓库流程继续处理这个 PR。",
-        ]
-    if status == "failed":
-        return [
-            "本次部署没有完成。",
-            "请先按 Summary 中的具体失败原因修复；仅使用 Summary 明确列出的已验证机器命令恢复。",
-        ]
-    return ["当前没有可执行的下一步命令，请查看 PR Summary 中当前状态和原因。"]
+    """Delegate every lifecycle status to the single next-action generator."""
+    return stage_next_action_lines(
+        status, repo=repo, pr_number=pr_number,
+        upload_public_base_url=upload_public_base_url,
+        machine_owners=machine_owners,
+        acceptance_reviewers=acceptance_reviewers,
+        reviewers_configured=reviewers_configured,
+        acceptance_pending=acceptance_pending,
+        evidence_url=evidence_url, blocked_hint=blocked_hint,
+        deployments=deployments, components=components,
+        machine_groups=machine_groups,
+        approval_machine_scope=approval_machine_scope, attempt=attempt,
+        outcome_uncertain=outcome_uncertain, review_valid=review_valid,
+        policy_status=policy_status,
+    )
 
 def deploy_status_comment(
     status: str, head_sha: str, repo: str, pr_number: int,
@@ -3114,6 +3259,10 @@ def deploy_status_comment(
     machine_groups: list[dict] | None = None,
     attempt: dict | None = None,
     approval_machine_scope: str | None = None,
+    *, upload_public_base_url: str = "", machine_owners=None,
+    acceptance_reviewers=None, reviewers_configured: bool = True,
+    acceptance_pending: bool = False, evidence_url: str = "",
+    direct_approved: bool = False,
 ) -> str:
     lines = [
         BOT_MARKER,
@@ -3126,13 +3275,20 @@ def deploy_status_comment(
         "",
         "### Workflow",
         "",
-        _workflow_lines(status),
+        _workflow_lines(status, direct_approved=direct_approved),
         "",
         f"### {NEXT_ACTION_TITLE}",
         "",
         *_status_next_action(
             status, deployments, components, machine_groups, attempt,
             approval_machine_scope=approval_machine_scope,
+            repo=repo, pr_number=pr_number,
+            upload_public_base_url=upload_public_base_url,
+            machine_owners=machine_owners,
+            acceptance_reviewers=acceptance_reviewers,
+            reviewers_configured=reviewers_configured,
+            acceptance_pending=acceptance_pending,
+            evidence_url=evidence_url,
         ),
         "",
         "### 部署进度",
@@ -3152,6 +3308,7 @@ def deploying_comment(
     machine_groups: list[dict] | None = None,
     attempt: dict | None = None,
     last_lifecycle_event: str = "",
+    direct_approved: bool = False,
 ) -> str:
     """Full lifecycle body for the service's transient executing phase."""
     details = dict(attempt or {})
@@ -3161,6 +3318,7 @@ def deploying_comment(
         components=components, deployments=deployments,
         machine_groups=machine_groups, attempt=details,
         last_lifecycle_event=last_lifecycle_event,
+        direct_approved=direct_approved,
     )
 
 
@@ -3657,7 +3815,17 @@ def render_evidence_section(
         items = visible_attachments(group, key)
         items.sort(key=lambda item: sortable_time(first_valid_time(
             item.get("created_at"), item.get("uploaded_at"))), reverse=True)
-        started = first_valid_time(group.get("round_started_at"), group.get("started_at"))
+        # Testing entered at a known point in time, not at the round's
+        # beginning: a Summary written while reviewing must not claim the
+        # round started when the PR was first submitted.
+        # Preserve testing_started_at even after the round leaves "testing"
+        # status (succeeded / failed) so archived rounds keep the real test
+        # time. Fallback: deploy-complete history event → round_started_at.
+        started = None
+        if group.get("testing_started_at"):
+            started = group["testing_started_at"]
+        else:
+            started = first_valid_time(group.get("round_started_at"), group.get("started_at"))
         lines = [
             f"**Commit：** `{_escape(h)}`",
             f"**状态：** {_escape(round_status(group, key))}",
@@ -3720,6 +3888,34 @@ def render_evidence_section(
                 ])
                 if not is_video and preview_url:
                     lines.append(f"![{_escape(filename)}](<{preview_url}>)")
+        # Deployment log download for the current round. When a round deployed
+        # to more than one machine, every trusted ready log is linked per
+        # machine; a single-machine round keeps the exact original one-line
+        # "下载本轮部署日志" display unchanged.
+        machine_log_urls = group.get("deployment_log_urls")
+        if isinstance(machine_log_urls, dict):
+            machine_log_urls = {
+                machine: url for machine, url in machine_log_urls.items()
+                if isinstance(machine, str) and machine.strip()
+                and isinstance(url, str) and url.strip()
+            }
+        else:
+            machine_log_urls = {}
+        log_url = group.get("cos_log_download_url")
+        if len(machine_log_urls) > 1:
+            lines.extend(["", "### 部署日志", ""])
+            for machine in sorted(machine_log_urls):
+                lines.append(
+                    f"**`{_escape(machine)}`** · "
+                    f"[下载本轮部署日志](<{machine_log_urls[machine]}>)"
+                )
+        elif isinstance(log_url, str) and log_url.strip():
+            lines.extend([
+                "",
+                "### 部署日志",
+                "",
+                f"[下载本轮部署日志](<{log_url}>)",
+            ])
         return lines
 
     def round_summary(key, group):

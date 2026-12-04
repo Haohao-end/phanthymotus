@@ -1164,8 +1164,11 @@ async def test_deploy_ready_can_be_approved_without_request_deploy(controller):
     assert "test-owner" in guidance
     assert "@test-owner" not in guidance
     assert "`/approve_deploy machine=10.90.0.40`" in guidance
-    assert "直接执行 `/approve_deploy`" in guidance
-    assert "/request_deploy" not in guidance
+    assert "只有一台机器完整适配所有组件，也可以直接执行：" in guidance
+    assert "\n`/approve_deploy`\n" in guidance
+    # 申请部署是可选步骤，不是审批前置条件。
+    assert "不是部署审批的前提" in guidance
+    assert "`/request_deploy`" in guidance
 
 
 def test_multiple_compatible_machines_require_explicit_selector():

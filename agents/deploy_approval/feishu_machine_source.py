@@ -708,7 +708,23 @@ class FeishuMachineSource:
                 ip_values = [row[index].strip() for index in ip_columns]
                 if not any(values.values()) and not any(ip_values):
                     continue
-                if not all(values.values()) or not any(ip_values):
+                if not any(ip_values):
+                    # A device with a complete identity but no address cannot be
+                    # approved or deployed to (there is no endpoint to verify),
+                    # so it is not part of the addressable snapshot. One
+                    # un-networked device must not abort reading the whole
+                    # document. A row that has no IP *and* an incomplete
+                    # identity still fails closed: it may be a mislabelled row.
+                    if not all(values.values()):
+                        raise FeishuSyncError(
+                            "Feishu device table contains an incomplete row"
+                        )
+                    logger.warning(
+                        "FEISHU_DEVICE_ROW_SKIPPED reason=no_ip number=%s",
+                        values.get("number", ""),
+                    )
+                    continue
+                if not all(values.values()):
                     raise FeishuSyncError("Feishu device table contains an incomplete row")
                 number = self._normalize_number(values["number"])
                 brand = self._safe_device_metadata(values["brand"])

@@ -895,6 +895,7 @@ class GitHubCommandWatcher:
         item = (repo, pr_number)
         if (not isinstance(repo, str) or type(pr_number) is not int or pr_number <= 0
                 or not getattr(self.config, "auth_valid", False)
+                or not self._development_pr_allowed(repo, pr_number)
                 or repo not in self.config.active_repos
                 or repo not in self.config.github_repos):
             return False
@@ -1014,6 +1015,10 @@ class GitHubCommandWatcher:
                 continue
             number = pr.get("number")
             if type(number) is not int or number <= 0:
+                continue
+            if not self._development_pr_allowed(repo, number):
+                # Development mode only reconciles the configured PR; seeding
+                # any other open PR would be unrelated evidence work.
                 continue
             candidates.append((str(pr.get("updated_at") or ""), number))
         candidates.sort(reverse=True)
@@ -1369,8 +1374,18 @@ class GitHubCommandWatcher:
             return
         self._wakeup = asyncio.Event()
         self._running = True
+        development = self._development_target()
         self._task = asyncio.create_task(self._poll_loop())
-        self._recent_discovery_task = asyncio.create_task(self._recent_discovery_loop())
+        if development is None:
+            # Repository-level comment discovery is a production concern. In
+            # local development it would read beyond the one configured TEST
+            # ONLY PR, so it is never started there.
+            self._recent_discovery_task = asyncio.create_task(
+                self._recent_discovery_loop(),
+            )
+        # The listing scheduler always runs, but in development it is scoped
+        # below to the single configured repository, so the only read it can
+        # perform is the configured PR itself.
         self._open_pr_listing_scheduler_task = asyncio.create_task(
             self._open_pr_listing_refresh_loop(),
         )
@@ -1455,6 +1470,10 @@ class GitHubCommandWatcher:
 
     async def _recent_discovery_loop(self) -> None:
         """Discover new comments independently; this task never writes PR state."""
+        if self._development_target() is not None:
+            # Development mode is limited to one PR; the normal target-PR scan
+            # reads that PR's comments, so no repository-level discovery runs.
+            return
         interval = max(1.0, min(10.0, float(self.config.poll_interval_seconds)))
         next_run = self._monotonic()
         while self._running:
@@ -2370,11 +2389,26 @@ class GitHubCommandWatcher:
         task = asyncio.current_task()
         started = self._monotonic()
         returned_count = 0
+        development = self._development_target()
         try:
-            prs = await asyncio.wait_for(
-                self.proxy.get_open_prs(repo),
-                timeout=OPEN_PR_LIST_QUERY_TIMEOUT_SECONDS,
-            )
+            if development is not None:
+                # Local development reads exactly one PR by number instead of a
+                # repository-wide listing, so no out-of-scope PR is ever
+                # requested from GitHub.
+                if (development[0] == repo.casefold()
+                        and self._open_pr_listing_repo_is_authorized(repo)):
+                    pr = await asyncio.wait_for(
+                        self.proxy.get_pr(repo, development[1]),
+                        timeout=OPEN_PR_LIST_QUERY_TIMEOUT_SECONDS,
+                    )
+                    prs = [pr] if isinstance(pr, dict) and pr.get("number") else []
+                else:
+                    prs = []
+            else:
+                prs = await asyncio.wait_for(
+                    self.proxy.get_open_prs(repo),
+                    timeout=OPEN_PR_LIST_QUERY_TIMEOUT_SECONDS,
+                )
             if not isinstance(prs, list):
                 raise TypeError("open PR listing did not return a list")
             returned_count = len(prs)
@@ -3560,6 +3594,11 @@ class GitHubCommandWatcher:
 
     async def _discover_recent_command_prs(self, repos: list[str]) -> bool:
         """Queue a small set of PRs referenced by the newest command comments."""
+        if self._development_target() is not None:
+            # Development mode never performs repository-level comment
+            # discovery. The ordinary target-PR scan reads that PR's full
+            # comment history through the single serial writer.
+            return False
         list_recent = getattr(self._github, "list_recent_issue_comments", None)
         if not callable(list_recent):
             return False
@@ -4389,6 +4428,9 @@ class GitHubCommandWatcher:
     def _register_machine_projection_task(
         self, item: tuple[str, int], version: object,
     ) -> bool:
+        if not self._development_pr_allowed(item[0], item[1]):
+            # Development mode never registers projection work for another PR.
+            return False
         authorization_generation = self._repo_baseline_cutoff_utc.get(item[0])
         previous = self._machine_refresh_task_records.get(item)
         if (isinstance(previous, dict)

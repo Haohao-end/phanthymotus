@@ -1,6 +1,7 @@
 """Read-only capabilities, scoped upload invitations, and proof-bound writes."""
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
 import hashlib
@@ -81,17 +82,36 @@ def cos_ready(config):
 
 
 _INGRESS_PROBE_CACHE: dict[tuple[str, int], tuple[float, bool]] = {}
-_INGRESS_PROBE_TTL = 20.0
-_INGRESS_PROBE_TIMEOUT_SECONDS = 3.5
+# A successful probe is reused for a bounded window, not indefinitely. A
+# background refresh is started before expiry so a normal request never pays
+# the probe latency or sees a fail-closed gap.
+_INGRESS_PROBE_TTL = 30.0
+_INGRESS_PROBE_FAILURE_TTL = 5.0
+_INGRESS_PROBE_REFRESH_AT = 18.0
+# The probe traverses Pages -> Worker -> VPC -> this process. Real end-to-end
+# latency is a few seconds and occasionally higher, so the per-attempt timeout
+# is generous but still bounded; write paths additionally bound their wait.
+_INGRESS_PROBE_TIMEOUT_SECONDS = 10.0
+_INGRESS_PROBE_WAIT_SECONDS = 12.0
 _INGRESS_PROBE_MAX_WORKERS = 2
 _INGRESS_PROBE_MAX_CACHE_ENTRIES = 64
 _INGRESS_PROBE_LOCK = threading.Lock()
 _INGRESS_PROBE_SLOTS = threading.BoundedSemaphore(_INGRESS_PROBE_MAX_WORKERS)
-_INGRESS_PROBE_IN_FLIGHT: set[tuple[str, int]] = set()
+_INGRESS_PROBE_IN_FLIGHT: dict[tuple[str, int], '_IngressProbeFlight'] = {}
 _INGRESS_PROBE_EXECUTOR = ThreadPoolExecutor(
     max_workers=_INGRESS_PROBE_MAX_WORKERS,
     thread_name_prefix='evidence-ingress-probe',
 )
+
+
+class _IngressProbeFlight:
+    """Shared completion signal for one in-flight probe (single-flight)."""
+
+    __slots__ = ('event', 'result')
+
+    def __init__(self) -> None:
+        self.event = threading.Event()
+        self.result: bool | None = None
 
 
 def _execute_https_probe(host: str, port: int) -> bool:
@@ -147,66 +167,146 @@ def public_https_ingress_configured(config) -> bool:
     return is_evidence_ingress_url(base)
 
 
-def _cache_ingress_probe(key: tuple[str, int], accessible: bool) -> None:
-    now = time.monotonic()
-    with _INGRESS_PROBE_LOCK:
-        _INGRESS_PROBE_CACHE[key] = (now, accessible)
-        if len(_INGRESS_PROBE_CACHE) > _INGRESS_PROBE_MAX_CACHE_ENTRIES:
-            oldest = min(_INGRESS_PROBE_CACHE, key=lambda item: _INGRESS_PROBE_CACHE[item][0])
-            _INGRESS_PROBE_CACHE.pop(oldest, None)
-        _INGRESS_PROBE_IN_FLIGHT.discard(key)
-    _INGRESS_PROBE_SLOTS.release()
+def _ingress_probe_key(config):
+    """Return the validated (host, port) probe key, or None if not eligible."""
+    base = getattr(config, 'evidence_public_base_url', '')
+    if not is_stable_public_base_url(base):
+        return None
+    parsed = urlsplit(base)
+    if parsed.scheme.lower() != 'https':
+        return None
+    host = (parsed.hostname or '').lower()
+    if not host:
+        return None
+    return host, (parsed.port or 443)
 
 
-def _run_ingress_probe(key: tuple[str, int]) -> None:
+def _probe_entry_valid(cached, now):
+    """A cached probe result is valid until its (success/failure) TTL elapses."""
+    if cached is None:
+        return False
+    ttl = _INGRESS_PROBE_TTL if cached[1] else _INGRESS_PROBE_FAILURE_TTL
+    return now - cached[0] < ttl
+
+
+def _run_ingress_probe(key: tuple[str, int], flight: '_IngressProbeFlight') -> None:
     try:
         accessible = _execute_https_probe(*key)
     except Exception:
         accessible = False
-    _cache_ingress_probe(key, accessible)
+    now = time.monotonic()
+    with _INGRESS_PROBE_LOCK:
+        previous = _INGRESS_PROBE_CACHE.get(key)
+        # A single failed probe (often a transient timeout on the Pages/Worker/VPC
+        # hop) must not discard a success that has not yet reached its own TTL.
+        # The prior success keeps governing only until its TTL; past that the
+        # failure is authoritative and writes are rejected.
+        preserve_prior = (
+            not accessible and previous is not None and previous[1]
+            and now - previous[0] < _INGRESS_PROBE_TTL)
+        if not preserve_prior:
+            _INGRESS_PROBE_CACHE[key] = (now, accessible)
+            if len(_INGRESS_PROBE_CACHE) > _INGRESS_PROBE_MAX_CACHE_ENTRIES:
+                oldest = min(_INGRESS_PROBE_CACHE, key=lambda item: _INGRESS_PROBE_CACHE[item][0])
+                _INGRESS_PROBE_CACHE.pop(oldest, None)
+        # Only clear the in-flight marker this worker owns; a newer probe must
+        # not be discarded by a stale completion.
+        if _INGRESS_PROBE_IN_FLIGHT.get(key) is flight:
+            _INGRESS_PROBE_IN_FLIGHT.pop(key, None)
+    # A preserved prior success means the effective verdict stays ``True``.
+    flight.result = True if (preserve_prior or accessible) else False
+    flight.event.set()
+    _INGRESS_PROBE_SLOTS.release()
+
+
+def _start_probe_locked(key: tuple[str, int]):
+    """Start (or join) a single in-flight probe for ``key``. Caller holds the lock.
+
+    Probes for the same ingress are merged: concurrent requests share one
+    completion event instead of each paying the probe latency.
+    """
+    flight = _INGRESS_PROBE_IN_FLIGHT.get(key)
+    if flight is not None:
+        return flight
+    if not _INGRESS_PROBE_SLOTS.acquire(blocking=False):
+        return None
+    flight = _IngressProbeFlight()
+    _INGRESS_PROBE_IN_FLIGHT[key] = flight
+    try:
+        _INGRESS_PROBE_EXECUTOR.submit(_run_ingress_probe, key, flight)
+    except RuntimeError:
+        _INGRESS_PROBE_IN_FLIGHT.pop(key, None)
+        _INGRESS_PROBE_SLOTS.release()
+        return None
+    return flight
+
+
+def _consider_refresh_locked(key: tuple[str, int], cached, now) -> None:
+    """Proactively refresh a still-valid cache entry before it expires."""
+    if cached is not None and cached[1] and now - cached[0] >= _INGRESS_PROBE_REFRESH_AT:
+        _start_probe_locked(key)
 
 
 def public_https_ingress_accessible(config) -> bool:
-    """Return fresh public HTTPS health without blocking the request thread.
+    """Synchronous, non-blocking ingress health for sync callers.
 
-    Network I/O runs in a bounded worker pool. A cache miss starts a probe and
-    fails closed until that probe completes; an async FastAPI handler never
-    waits for DNS, connect, TLS, or response-body I/O here.
+    Returns the cached verdict when one is valid, proactively refreshing before
+    expiry so a steady request stream never observes a fail-closed gap. On a
+    cold/expired cache it starts a single-flight probe and returns ``False`` for
+    this call only; async request paths use the bounded-wait variant below.
     """
-    base = getattr(config, 'evidence_public_base_url', '')
-    if not is_stable_public_base_url(base):
+    key = _ingress_probe_key(config)
+    if key is None:
         return False
-    parsed = urlsplit(base)
-    if parsed.scheme.lower() != 'https':
-        return False
-    host = (parsed.hostname or '').lower()
-    port = parsed.port or 443
-    if not host:
-        return False
-
-    key = (host, port)
     now = time.monotonic()
     with _INGRESS_PROBE_LOCK:
         cached = _INGRESS_PROBE_CACHE.get(key)
-        if cached is not None and now - cached[0] < _INGRESS_PROBE_TTL:
+        if _probe_entry_valid(cached, now):
+            _consider_refresh_locked(key, cached, now)
             return cached[1]
-        if key in _INGRESS_PROBE_IN_FLIGHT:
-            return False
-        if not _INGRESS_PROBE_SLOTS.acquire(blocking=False):
-            return False
-        _INGRESS_PROBE_IN_FLIGHT.add(key)
-        try:
-            _INGRESS_PROBE_EXECUTOR.submit(_run_ingress_probe, key)
-        except RuntimeError:
-            _INGRESS_PROBE_IN_FLIGHT.discard(key)
-            _INGRESS_PROBE_SLOTS.release()
-            return False
+        _start_probe_locked(key)
     return False
+
+
+async def _public_https_ingress_accessible_async(config) -> bool:
+    """Async ingress health that bounded-waits for a single-flight probe.
+
+    A fresh cache hit returns immediately (proactively refreshing before
+    expiry). On a cold/expired cache the request joins the in-flight probe and
+    waits for its result without blocking the event loop, so the probe's own
+    loopback ``/healthz`` handler can still run. A real probe failure, an
+    unavailable probe slot, or a bounded-timeout exhaustion still yields
+    ``False`` so writes remain rejected.
+    """
+    key = _ingress_probe_key(config)
+    if key is None:
+        return False
+    loop = asyncio.get_running_loop()
+    now = time.monotonic()
+    with _INGRESS_PROBE_LOCK:
+        cached = _INGRESS_PROBE_CACHE.get(key)
+        if _probe_entry_valid(cached, now):
+            _consider_refresh_locked(key, cached, now)
+            return cached[1]
+        flight = _start_probe_locked(key)
+    if flight is None:
+        return False
+    deadline = loop.time() + _INGRESS_PROBE_WAIT_SECONDS
+    while not flight.event.is_set():
+        if loop.time() >= deadline:
+            return False
+        await asyncio.sleep(0.05)
+    return flight.result is True
 
 
 def public_https_ingress_ready(config) -> bool:
     """Public ingress is ready only if syntactically configured AND actively reachable."""
     return public_https_ingress_configured(config) and public_https_ingress_accessible(config)
+
+
+async def public_https_ingress_ready_async(config) -> bool:
+    """Async readiness used by request handlers so they never fail closed spuriously."""
+    return public_https_ingress_configured(config) and await _public_https_ingress_accessible_async(config)
 
 
 def _configured_https_authority(config):
@@ -250,11 +350,14 @@ def _configured_https_request(request):
     return forwarded_proto == [b'https'] and trusted_proxy_peer
 
 
-def readiness(config, evidence_service=None, request=None):
+def readiness(config, evidence_service=None, request=None, *, accessible=None):
     storage = cos_ready(config)
     backend = storage and evidence_service is not None and bool(getattr(config, 'auth_valid', False))
     configured = public_https_ingress_configured(config)
-    accessible = configured and public_https_ingress_accessible(config)
+    if accessible is None:
+        accessible = configured and public_https_ingress_accessible(config)
+    else:
+        accessible = configured and accessible
     ingress_ready = configured and accessible
     local_tunnel = bool(backend and request is not None and _is_local_tunnel_request(
         request, require_origin=False))
@@ -266,14 +369,23 @@ def readiness(config, evidence_service=None, request=None):
         'PUBLIC_HTTPS_INGRESS_READY': ingress_ready,
         'STABLE_PUBLIC_HTTPS_INGRESS_READY': configured and accessible,
         'LOCAL_SSH_TUNNEL_READY': local_tunnel,
-        # A loopback SSH tunnel is useful for local development, but it cannot
-        # back Summary links that must remain usable after the tunnel ends.
-        'BROWSER_UPLOAD_READY': backend and ingress_ready,
+        # Browser writes require the configured HTTPS entry and a ready backend.
+        # Reaching the ingress from this process is a health diagnostic only: an
+        # egress probe must never be the precondition for accepting a legitimate
+        # upload whose request already proves the trusted origin.
+        'BROWSER_UPLOAD_READY': backend and configured,
         'status': '' if backend and ingress_ready else (
             'EVIDENCE_BACKEND_PENDING' if not backend else
             'PUBLIC_INGRESS_UNAVAILABLE' if (configured and not accessible) else
             'PUBLIC_INGRESS_PENDING'),
     }
+
+
+async def readiness_async(config, evidence_service=None, request=None):
+    """Async variant that bounded-waits for a probe instead of failing closed."""
+    configured = public_https_ingress_configured(config)
+    accessible = configured and await _public_https_ingress_accessible_async(config)
+    return readiness(config, evidence_service, request=request, accessible=accessible)
 
 
 def _is_local_tunnel_request(request, *, require_origin=True):
@@ -470,15 +582,17 @@ def bind_read_session(response, request, token):
     _cookie(response, request, CAPABILITY_COOKIE, token, SESSION_SECONDS)
 
 
-def _trusted_origin(request, *, require_header=True):
+async def _trusted_origin(request, *, require_header=True):
     config = request.app.state.config
     if _is_local_tunnel_request(request, require_origin=require_header):
         return 'http://127.0.0.1:25001'
     if request.headers.get('host', '').lower() == '127.0.0.1:25001':
         raise HTTPException(403, detail='evidence_origin_failed')
     base = getattr(config, 'evidence_public_base_url', '')
-    if not public_https_ingress_ready(config):
-        raise HTTPException(503, detail='PUBLIC_INGRESS_PENDING')
+    # Authorization is decided from the request itself: the configured host,
+    # direct TLS or the loopback proxy's HTTPS marker, the Origin header and
+    # Sec-Fetch-Site. The external ingress probe is a health diagnostic and is
+    # deliberately not consulted here.
     parsed = urlsplit(base)
     origin = f'{parsed.scheme}://{_configured_https_authority(config)}'.lower()
     if not _configured_https_request(request):
@@ -491,10 +605,14 @@ def _trusted_origin(request, *, require_header=True):
     return origin
 
 
-def _trusted_upload_origin(request):
-    """Require the configured HTTPS origin for bearer-capability writes."""
-    if not public_https_ingress_ready(request.app.state.config):
-        raise HTTPException(503, detail='PUBLIC_INGRESS_PENDING')
+async def _trusted_upload_origin(request):
+    """Require the configured HTTPS origin for bearer-capability writes.
+
+    The decision never waits on the external ingress probe: a legitimate write
+    arrives on the configured host over TLS (or the loopback proxy's HTTPS
+    marker) with a matching Origin. Reachability of the ingress from this
+    process is reported by readiness for diagnostics only.
+    """
     parsed = urlsplit(request.app.state.config.evidence_public_base_url)
     expected_origin = f'https://{_configured_https_authority(request.app.state.config)}'.lower()
     origin = request.headers.get('origin', '').rstrip('/').lower()
@@ -583,7 +701,7 @@ async def _comment_proof_principal(request, repo, pr_number):
         raise HTTPException(403, detail='evidence_comment_identity_invalid')
     # Every authenticated read/write after proof issuance is same-origin and
     # tied to the configured HTTPS ingress; Host and forwarded headers are ignored.
-    _trusted_origin(request, require_header=request.method in ('POST', 'PUT', 'DELETE'))
+    await _trusted_origin(request, require_header=request.method in ('POST', 'PUT', 'DELETE'))
     return {
         'id': int(uid), 'login': login, 'actor': login,
         'auth_method': 'github_comment_proof', 'upload_method': 'github_comment_proof',
@@ -631,7 +749,7 @@ async def verified_principal(request: Request, repo: str, pr_number: int, *, wri
         if write and request.method not in ('POST', 'PUT', 'DELETE'):
             raise HTTPException(405, detail='evidence_write_method_required')
         if write:
-            _trusted_origin(request)
+            await _trusted_origin(request)
         return await _comment_proof_principal(request, repo, pr_number), ''
     invite_token = request.cookies.get(UPLOAD_COOKIE, '')
     if invite_token and purpose in {PURPOSE, UPLOAD_PURPOSE}:
@@ -650,7 +768,7 @@ async def verified_principal(request: Request, repo: str, pr_number: int, *, wri
             if write:
                 if request.method not in ('POST', 'PUT', 'DELETE'):
                     raise HTTPException(405, detail='evidence_write_method_required')
-                _trusted_upload_origin(request)
+                await _trusted_upload_origin(request)
             client_key = request.headers.get('x-evidence-client-key', '')
             if not re.fullmatch(r'[0-9a-f]{64}', client_key):
                 if (request.method == 'GET' and request.url.path.startswith('/evidence/')
@@ -698,9 +816,9 @@ async def verified_principal(request: Request, repo: str, pr_number: int, *, wri
                     }, '')
     if write:
         if purpose == UPLOAD_PURPOSE:
-            _trusted_upload_origin(request)
+            await _trusted_upload_origin(request)
         else:
-            _trusted_origin(request)
+            await _trusted_origin(request)
         raise HTTPException(401, detail='evidence_comment_proof_required')
     config = request.app.state.config
     token = request.query_params.get('cap') or request.cookies.get(CAPABILITY_COOKIE, '')

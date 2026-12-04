@@ -268,7 +268,10 @@ async def _trusted_summary_page_capability(request, repo, pr, *, target_head=Non
                                            target_round=None):
     """Mint a page-only read capability for a trusted current or archived round."""
     config = request.app.state.config
-    if (not evidence_auth.public_https_ingress_ready(config)
+    # Eligibility is decided by the request's own identity: configured HTTPS
+    # entry plus the configured host/TLS marker. Reachability of the ingress is
+    # a health diagnostic and must not gate legitimate reads.
+    if (not evidence_auth.public_https_ingress_configured(config)
             or not evidence_auth._configured_https_request(request)):
         return None
     if (target_head is None) != (target_round is None):
@@ -519,7 +522,7 @@ async def _dispatch(request, owner, repo, pr, action, **path):
             'github_user_authenticated': bool(principal.get('github_user_authenticated')),
             'actor_verified': principal.get('actor_verified') is True,
             'auth_method': principal.get('auth_method', 'github_comment_proof'),
-            'readiness': evidence_auth.readiness(
+            'readiness': await evidence_auth.readiness_async(
                 request.app.state.config, request.app.state.evidence_service, request=request),
             'repo': canonical, 'pr_number': pr, 'summary_updated': None,
             'max_file_bytes': request.app.state.config.evidence_max_file_bytes,
@@ -632,7 +635,7 @@ async def _dispatch(request, owner, repo, pr, action, **path):
                   'github_user_authenticated': bool(principal.get('github_user_authenticated')),
                   'actor_verified': principal.get('actor_verified') is True,
                   'auth_method': principal.get('auth_method', 'github_comment_proof'),
-                  'readiness': evidence_auth.readiness(
+                  'readiness': await evidence_auth.readiness_async(
                       request.app.state.config, request.app.state.evidence_service, request=request),
                   'attachments': attachments, 'repo': canonical, 'pr_number': pr,
                   # PR state is returned from the EvidenceService's validated
@@ -812,7 +815,7 @@ async def page(request: Request, owner: str, repo: str, pr: int):
             ), headers=headers)
             evidence_auth.bind_upload_session(response, request, session)
         else:
-            if not evidence_auth.public_https_ingress_ready(request.app.state.config):
+            if not evidence_auth.public_https_ingress_configured(request.app.state.config):
                 # Upload is optional; a missing public entry must not look like
                 # a failed deployment or a closed PR.
                 raise HTTPException(503, detail='evidence_public_entry_unavailable')
@@ -913,7 +916,7 @@ async def _trusted_page_context(request: Request, repo: str, pr: int) -> dict:
             or not isinstance(round_id, str)
             or not re.fullmatch(re.escape(head_sha) + r'-[0-9]+', round_id)):
         raise HTTPException(409, detail='evidence_round_changed')
-    ready = evidence_auth.readiness(
+    ready = await evidence_auth.readiness_async(
         request.app.state.config, request.app.state.evidence_service, request=request,
     )
     writable = bool(

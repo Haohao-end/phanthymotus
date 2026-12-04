@@ -763,8 +763,10 @@ def test_no_registry_legacy_terms_in_production_files():
 
 
 def _summary_next_action(markdown: str) -> str:
-    heading = "### Next action"
-    start = markdown.index(heading) + len(heading)
+    match = re.search(r"(?m)^### (?:Next action|现在需要做什么)[ \t]*$", markdown)
+    if match is None:
+        raise AssertionError("Next action heading not found")
+    start = match.end()
     next_heading = re.search(r"(?m)^### ", markdown[start:])
     end = start + next_heading.start() if next_heading else len(markdown)
     return markdown[start:end].strip()
@@ -831,15 +833,15 @@ def test_summary_only_next_action_changes_for_lifecycle_states():
     }
     expected_headings = {
         "review-required": [
-            "Deploy Approval — Lifecycle", "Workflow", "Next action", "Current Deployment",
+            "Deploy Approval — Lifecycle", "Workflow", "现在需要做什么", "部署进度",
         ],
         "deploy-ready": [
-            "Deploy Approval — Lifecycle", "Workflow", "Next action", "构建结果",
+            "Deploy Approval — Lifecycle", "Workflow", "现在需要做什么", "构建结果",
         ],
         "deploying": [
-            "Deploy Approval — Lifecycle", "Workflow", "Next action", "部署进度",
+            "Deploy Approval — Lifecycle", "Workflow", "现在需要做什么", "部署进度",
         ],
-        "testing": ["Deploy Approval — Lifecycle", "Workflow", "Next action"],
+        "testing": ["Deploy Approval — Lifecycle", "Workflow", "现在需要做什么"],
     }
     expected_workflow_steps = [
         "1. Request Review",
@@ -853,7 +855,7 @@ def test_summary_only_next_action_changes_for_lifecycle_states():
     ]
     for status, markdown in summaries.items():
         assert _summary_headings(markdown) == expected_headings[status]
-        assert markdown.count("### Next action") == 1
+        assert markdown.count("### 现在需要做什么") == 1
         action = _summary_next_action(markdown)
         assert "**Machine Owner**" not in action
         assert "**Developer**" not in action
@@ -876,19 +878,23 @@ def test_summary_only_next_action_changes_for_lifecycle_states():
     assert "**Status:** <code>deploying</code>" in deploying
     assert f"**Bound HEAD:** <code>{head[:7]}</code>" in deploying
     assert "**Repository:** <code>example/phanthymotus</code>" in deploying
-    assert "等待当前 HEAD 的 Review 和镜像构建结果" in _summary_next_action(
+    assert "当前提交还没有审核和镜像构建结果" in _summary_next_action(
         summaries["review-required"],
     )
-    assert "当前 HEAD 的 Review 和镜像构建均已完成，可以部署" in _summary_next_action(ready)
+    assert "`/request_bot_review`" in _summary_next_action(
+        summaries["review-required"],
+    )
+    assert "当前提交的代码审核或镜像构建还没有完成" not in _summary_next_action(ready)
     deploying_action = _summary_next_action(deploying)
     assert machine["alias"] in deploying_action
     assert machine["ip"] in deploying_action
     assert component["image_ref"] in deploying_action
-    assert "当前部署尚未完成" in deploying_action
-    assert "等待部署结果" in deploying_action
+    assert "部署正在进行" in deploying_action
+    assert "不要重复提交审批" in deploying_action
+    assert "`/deploy_status`" in deploying_action
     assert "testing" not in deploying_action.casefold()
     testing_action = _summary_next_action(testing)
-    assert "机器已部署，可以开始测试" in testing_action
+    assert "机器已经部署，现在可以开始测试" in testing_action
     assert "`/request_acceptance`" in testing_action
     # The testing builder has no Bound HEAD field in HEAD; retain that layout.
     assert "**Bound HEAD:**" not in testing
@@ -1005,6 +1011,10 @@ def test_deploy_ready_lists_exact_machine_commands_without_placeholder():
             "identity_confirmed": True, "approval_available": True,
             "ip_command_safe": True, "command_selector": ip,
             "component_ids": [component["component_id"]],
+            "verified_endpoints": [{
+                "ip": ip, "label": "",
+                "component_ids": [component["component_id"]],
+            }],
         }
 
     single = comments_mod.deploy_ready(
@@ -1017,10 +1027,10 @@ def test_deploy_ready_lists_exact_machine_commands_without_placeholder():
     assert "driver example/driver" in single
     assert "`/approve_deploy machine=10.100.129.168`" in single
     assert "`/approve_deploy`" in single
-    assert "`/request_deploy` 是可选操作" in single
+    assert "可选申请（不是审批前置条件）" in single
+    assert "`/request_deploy`" in single
     assert "machine=<alias-or-ip>" not in single
     assert "machine=..." not in single
-
     multiple = comments_mod.deploy_ready(
         repo, 473, head, [build], review_evidence=review,
         machine_groups=[
@@ -1048,10 +1058,11 @@ def test_testing_next_action_exposes_upload_url_and_actual_reviewers():
         repo, 473, head, evidence_url=upload_url,
     )
     testing_action = _summary_next_action(testing)
-    assert "机器已部署，可以开始测试" in testing_action
-    assert f"[可选上传测试视频或图片](<{upload_url}>)" in testing_action
-    assert "可选上传实际效果视频或图片" in testing_action
+    assert "机器已经部署，现在可以开始测试" in testing_action
+    assert "测试完成后执行：" in testing_action
     assert "`/request_acceptance`" in testing_action
+    assert f"[上传测试视频或图片](<{upload_url}>)" in testing_action
+    assert "上传测试视频或图片（完全可选，不影响验收）" in testing_action
 
     reviewers = ["reviewer-one", "reviewer-two"]
     pending = comments_mod.testing(
@@ -1062,10 +1073,11 @@ def test_testing_next_action_exposes_upload_url_and_actual_reviewers():
     )
     pending_action = _summary_next_action(pending)
     for reviewer in reviewers:
-        assert f"@{reviewer}" in pending_action
-    assert "负责检查和记录" in pending_action
+        assert reviewer in pending_action
+        assert f"@{reviewer}" not in pending_action
+    assert "检查测试证据和实际部署效果" in pending_action
     assert "`/record_test result=pass`" in pending_action
     assert "`/record_test result=fail`" in pending_action
-    assert f"[可选上传测试视频或图片](<{upload_url}>)" in pending_action
-    assert "上传完全可选" in pending_action
+    assert f"[上传测试视频或图片](<{upload_url}>)" in pending_action
+    assert "上传测试视频或图片（完全可选，不影响验收）" in pending_action
     assert "test_reviewers.yaml" not in pending_action

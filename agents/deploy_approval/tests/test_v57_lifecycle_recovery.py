@@ -21,7 +21,8 @@ COMMENT_ID = 1701
 MACHINE = "rm75-test-01"
 MACHINE_IP = "10.110.8.244"
 TARGET_IMAGE = "registry.example/phanthymotus/perception@sha256:" + "b" * 64
-UPLOAD_URL = "https://evidence.example/pr/573/upload"
+UPLOAD_BASE = "https://evidence.example"
+UPLOAD_URL = f"{UPLOAD_BASE}/evidence/{REPO}/pulls/{PR}"
 API = "https://api.github.com"
 
 
@@ -152,7 +153,10 @@ class FakeProxy:
 
 
 def _controller(state=None, *, proxy=None):
-    config = make_config(github_repos=[REPO], active_repos=[REPO])
+    config = make_config(
+        github_repos=[REPO], active_repos=[REPO],
+        evidence_public_base_url=UPLOAD_BASE,
+    )
     proxy = proxy or FakeProxy(state)
     controller = DeployController(
         config, proxy, Policy(config), MagicMock(),
@@ -171,7 +175,6 @@ def _quiet_tick(controller):
         side_effect=lambda deployments, repo: deployments,
     )
     controller._save_deployed_machine_log = AsyncMock(return_value=True)
-    controller._current_testing_upload_url = AsyncMock(return_value=UPLOAD_URL)
 
 
 def _preflight_state(*, started_at=None, status="deploy-requested") -> dict:
@@ -337,9 +340,10 @@ async def test_uncertain_deployment_posts_one_escalation_after_threshold():
         TARGET_IMAGE,
         "15 分钟",
         "Agent Core",
-        "不要重复执行 `/approve_deploy`",
+        "不要重复提交审批",
         "只读核对",
         "自动更新状态",
+        "`/deploy_status`",
     ):
         assert expected in message
     assert "<!-- deploy-approval-notice:v1:" in message

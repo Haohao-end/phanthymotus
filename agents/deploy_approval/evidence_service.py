@@ -571,6 +571,119 @@ class EvidenceService:
                 return False, NOTIFICATION_FAILED
         return True, ''
 
+    async def _ready_notification_next_action(self, repo, pr_number, operation):
+        """Return the lifecycle next step appended to a ready-upload comment.
+
+        The text comes from the same unified stage generator the Summary and
+        command replies use, resolved from the trusted lifecycle state. It is
+        emitted only while that state still binds this attachment's exact
+        HEAD/round, so a backfilled notification for an earlier round never
+        carries commands for a later stage. Any unreadable or moved state, or
+        any generator failure, yields ``""`` and the notification is posted
+        unchanged.
+        """
+        try:
+            state = await self.proxy.read_hidden_state(repo, pr_number)
+        except Exception as exc:
+            logger.warning(
+                'evidence ready next action state read failed %s#%s exception=%s',
+                repo, pr_number, type(exc).__name__,
+            )
+            return ''
+        if not isinstance(state, dict):
+            return ''
+        head_sha = operation.get('head_sha')
+        round_id = operation.get('round_id')
+        if state.get('head_sha') != head_sha:
+            return ''
+        try:
+            if round_id_for_state(state) != round_id:
+                return ''
+        except (EvidenceError, TypeError, ValueError):
+            return ''
+        status = state.get('status')
+        # Only post-deployment stages are appended here: deploy-ready and
+        # deploy-requested guidance needs a live verified machine projection,
+        # and a stale approval command would be worse than no guidance.
+        if status not in {'testing', 'acceptance-required', 'succeeded', 'failed'}:
+            return ''
+        from . import comments as comments_mod
+        controller = self.controller
+        try:
+            blocked_hint = await controller._testing_blocked_hint(
+                state, repo, pr_number, allow_live_probe=False,
+            )
+        except Exception as exc:
+            logger.warning(
+                'evidence ready next action drift hint failed %s#%s exception=%s',
+                repo, pr_number, type(exc).__name__,
+            )
+            blocked_hint = ''
+        acceptance_pending = False
+        reviewers_configured, reviewers = False, []
+        try:
+            pr = await self.proxy.get_pr(repo, pr_number)
+        except Exception as exc:
+            logger.warning(
+                'evidence ready next action PR read failed %s#%s exception=%s',
+                repo, pr_number, type(exc).__name__,
+            )
+            return ''
+        if not isinstance(pr, dict):
+            return ''
+        try:
+            acceptance_pending = bool(
+                controller._acceptance_request_is_pending(state)
+            )
+            reviewers_configured, reviewers = (
+                controller._eligible_acceptance_reviewers(repo, pr)
+            )
+            upload_base = controller._upload_public_base_url()
+            machine_owners = controller._current_round_machine_owners(state, repo)
+        except Exception as exc:
+            logger.warning(
+                'evidence ready next action context failed %s#%s exception=%s',
+                repo, pr_number, type(exc).__name__,
+            )
+            return ''
+        failed_stage = (
+            'acceptance' if state.get('test_result') == 'fail' else 'deployment'
+        )
+        try:
+            test_only = bool(controller._is_test_only_pr(pr))
+        except Exception:
+            test_only = False
+        try:
+            lines = comments_mod.stage_next_action_lines(
+                status, repo=repo, pr_number=pr_number,
+                upload_public_base_url=upload_base,
+                machine_owners=machine_owners,
+                acceptance_reviewers=reviewers,
+                reviewers_configured=reviewers_configured,
+                acceptance_pending=acceptance_pending,
+                blocked_hint=blocked_hint,
+                failed_stage=failed_stage,
+                test_only=test_only,
+            )
+        except Exception as exc:
+            logger.warning(
+                'evidence ready next action build failed %s#%s exception=%s',
+                repo, pr_number, type(exc).__name__,
+            )
+            return ''
+        # The upload comment is validated for exactly one direct attachment
+        # link; the fixed upload page and any other URL are rejected. Keep the
+        # appended stage text link-free.
+        kept = [
+            line for line in lines
+            if '<https://' not in line and '上传测试视频或图片' not in line
+        ]
+        while kept and not kept[-1].strip():
+            kept.pop()
+        if not kept:
+            return ''
+        return '\n'.join(['', '**现在需要做什么**', '', *kept])
+
     async def _ready_notification_context(self, repo, pr_number, operation):
         """Return ``(state, marker, body)`` for one ready attachment.
 
@@ -628,7 +741,7 @@ class EvidenceService:
         from .config import is_stable_public_base_url
         public_base = getattr(self.config, 'evidence_public_base_url', '')
         if (not is_stable_public_base_url(public_base)
-                or not evidence_auth.public_https_ingress_ready(self.config)):
+                or not await evidence_auth.public_https_ingress_ready_async(self.config)):
             return NOTIFICATION_PENDING, '', ''
         try:
             capability = evidence_auth.issue_capability(
@@ -663,6 +776,16 @@ class EvidenceService:
                 repo, pr_number,
             )
             return NOTIFICATION_PENDING, '', ''
+        # Append the current lifecycle next step, generated from the same
+        # unified stage generator the Summary and command replies use. The
+        # helper binds the text to this attachment's exact HEAD/round, so a
+        # backfilled notification for an earlier round never carries commands
+        # for a later stage.
+        next_action = await self._ready_notification_next_action(
+            repo, pr_number, operation,
+        )
+        if next_action:
+            body = body + next_action
         # The marker must be the deterministic one for this exact
         # repo/PR/HEAD/round/attachment identity. A comment whose marker does
         # not bind those fields can never dedupe to the right attachment. It is

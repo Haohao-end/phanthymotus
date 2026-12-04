@@ -2025,6 +2025,8 @@ class DeployController:
             current_head, evidence.build_comment_id,
         )
         next_state["round_started_at"] = utc_now()
+        # The superseding review round has its own request provenance.
+        next_state.pop("deployment_request_submitted", None)
         next_state["command"] = {
             "comment_id": cursor,
             "kind": "",
@@ -2178,6 +2180,9 @@ class DeployController:
             "phase": "completed",
             "args": {},
         }
+        # A fresh review round has its own provenance; never inherit the
+        # previous round's deployment-request fact.
+        state.pop("deployment_request_submitted", None)
 
     @staticmethod
     def _canonical_component_snapshot(components: list[dict]) -> list[dict]:
@@ -2864,12 +2869,21 @@ class DeployController:
         if is_runtime_redeploy:
             next_step = (
                 [
-                    "请以下机器负责人直接执行对应审批命令；`/request_deploy` 仍是可选的申请操作。",
+                    "请以下机器负责人直接执行对应审批命令。",
                     *command_lines,
+                    "",
+                    "审批完成后等待 PR Summary 更新。",
+                    "如需查询最新进度，执行：",
+                    "`/deploy_status`",
                 ]
-                if command_lines else self._machine_blocking_summary(
-                    verified_machine_groups, verification_components, pr=pr,
-                )
+                if command_lines else [
+                    *self._machine_blocking_summary(
+                        verified_machine_groups, verification_components, pr=pr,
+                    ),
+                    "",
+                    "如需查询最新进度，执行：",
+                    "`/deploy_status`",
+                ]
             )
             topic = "runtime-redeploy-request-created"
             message = "\n".join([
@@ -2881,10 +2895,19 @@ class DeployController:
                 [
                     "请以下机器负责人直接执行对应审批命令，部署完成后即可开始测试。",
                     *command_lines,
+                    "",
+                    "审批完成后等待 PR Summary 更新。",
+                    "如需查询最新进度，执行：",
+                    "`/deploy_status`",
                 ]
-                if command_lines else self._machine_blocking_summary(
-                    verified_machine_groups, verification_components, pr=pr,
-                )
+                if command_lines else [
+                    *self._machine_blocking_summary(
+                        verified_machine_groups, verification_components, pr=pr,
+                    ),
+                    "",
+                    "如需查询最新进度，执行：",
+                    "`/deploy_status`",
+                ]
             )
             topic = "deployment-requested-next-approver"
             message = "\n".join([
@@ -3095,7 +3118,8 @@ class DeployController:
                     message=(
                         "这条命令没有执行：保存部署申请时 PR 出现了新的提交，"
                         "旧申请没有用于当前代码。\n\n"
-                        "请等待当前提交的审核和构建结果，再按 PR Summary 操作。"
+                        "请等待当前提交的审核和构建结果，再按 PR Summary 操作；"
+                        "如需查询最新进度，执行：\n`/deploy_status`"
                     ),
                     allow_missing_state=True,
                 )
@@ -3401,6 +3425,9 @@ class DeployController:
             )
             state["round_id"] = make_round_id(pr_head, comment_id)
             state["round_started_at"] = utc_now()
+            # Durable per-round provenance: this round began with an explicit
+            # ``/request_deploy``.
+            state["deployment_request_submitted"] = True
             state["command"] = {
                 "comment_id": comment_id,
                 "kind": "request_deploy",
@@ -4049,7 +4076,17 @@ class DeployController:
                 return True
 
             _current_status = state.get("status", "")
-            deployment_request_submitted = _current_status == "deploy-requested"
+            # Prefer the persisted per-round fact; only a legacy round without
+            # it falls back to the live status. A deploy-ready round is the
+            # direct-approval path and therefore "not submitted" unless the
+            # durable fact says otherwise.
+            request_fact = self._deployment_request_submitted_fact(state)
+            deployment_request_submitted = (
+                request_fact if request_fact is not None
+                else _current_status == "deploy-requested"
+            )
+            if request_fact is not None:
+                state["deployment_request_submitted"] = request_fact
             redeploy_mode = False
             new_redeploy_round = False
             runtime_drift_checks = self._confirmed_runtime_drift(state)
@@ -4083,6 +4120,10 @@ class DeployController:
                 if handled:
                     return True
                 _current_status = state.get("status", "")
+                # A redeploy round rebuilt from a fresh snapshot may lack the
+                # durable fact; carry the one this command was validated against.
+                if type(state.get("deployment_request_submitted")) is not bool:
+                    state["deployment_request_submitted"] = deployment_request_submitted
                 if redeploy_mode:
                     redeploy_args = state.get("command", {}).get("args", {})
                     selected_redeploy_ip = self._canonical_primary_ipv4(
@@ -4439,6 +4480,7 @@ class DeployController:
                 "deploy-requested" if deployment_request_submitted else "deploy-ready"
             )
             state["status"] = preflight_source_status
+            state["deployment_request_submitted"] = deployment_request_submitted
             state["command"] = {
                 "comment_id": comment_id,
                 "kind": "approve_deploy",
@@ -4490,7 +4532,8 @@ class DeployController:
                     round_id=round_id_for_state(state), comment_id=comment_id,
                     topic="approval-preflight-started",
                     expected_command_kind="approve_deploy",
-                    message="审批已收到，正在检查部署条件。",
+                    message="审批已收到，正在检查部署条件。\n\n"
+                    "如需查询最新进度，执行：\n`/deploy_status`",
                 )
                 if not checking_notice:
                     return False
@@ -5202,10 +5245,12 @@ class DeployController:
                             message=(
                                 f"部署请求已发送但响应未确认：机器 `{machine.alias}`，"
                                 f"已验证 IP `{selected_endpoint}`，目标镜像 `{target_image}`。"
-                                "正在核对结果，请勿重复审批。"
+                                "正在核对结果，请勿重复审批。\n\n"
+                                "如需查询最新结果，执行：\n`/deploy_status`"
                                 if uncertain else
                                 f"部署已经开始：机器 `{machine.alias}`，使用已验证 IP `{selected_endpoint}`；"
-                                f"目标镜像 `{target_image}`。无需重复审批。"
+                                f"目标镜像 `{target_image}`。无需重复审批。\n\n"
+                                "如需查询最新进度，执行：\n`/deploy_status`"
                             ),
                         )
                     return True
@@ -5742,9 +5787,39 @@ class DeployController:
                     f"机器 `{machine_alias}`（IP `{machine.node_host}`）上的 {failure_component} "
                     f"没有完成部署。"
                 )
+                retry_commands: list[str] = []
+                try:
+                    remaining_components = [
+                        component for component in state.get("components", [])
+                        if isinstance(component, dict)
+                        and component.get("component_id")
+                        not in _component_id_set(state.get("deployments", []))
+                    ]
+                    candidate_groups = (
+                        self._runtime_redeploy_machine_groups(
+                            state, remaining_components, repo,
+                        )
+                        if state.get("runtime_redeploy") else
+                        self._get_machine_groups_for_components(
+                            remaining_components, repo,
+                        )
+                    )
+                    verified_groups = await self._machine_groups_verify_endpoints_for_guidance(
+                        self._exclude_unconfirmed_history_endpoints(
+                            candidate_groups, state, repo,
+                        ),
+                        repo, remaining_components,
+                        current_machine_probe_deadline(),
+                    )
+                    retry_commands = sorted(self._authorized_approval_commands(
+                        verified_groups,
+                    ))
+                except Exception:
+                    retry_commands = []
                 markdown = comments_mod.failed_comment(
                     repo, pr_number, pr_head, error=failure_detail,
                     failed_stage="deployment",
+                    retry_commands=retry_commands,
                 )
                 approve_attempt["outcome"] = "failed"
                 self._record_approve_attempt(state, approve_attempt)
@@ -5813,6 +5888,7 @@ class DeployController:
                             cos_bundle_sha256=str(cos_metadata.get("sha256", "") or ""),
                             cos_bundle_size=int(cos_metadata.get("size", 0) or 0),
                             failed_stage="deployment",
+                            retry_commands=retry_commands,
                         ),
                     )
                     if not rebound:
@@ -5845,6 +5921,7 @@ class DeployController:
                             cos_bundle_size=int(cos_metadata.get("size", 0) or 0),
                             cos_download_url=cos_download_url,
                             failed_stage="deployment",
+                            retry_commands=retry_commands,
                         ),
                     )
                     if not rebound:
@@ -5919,7 +5996,7 @@ class DeployController:
                 deploy_event = {
                     "event": f"Machine `{machine_alias}` deployed",
                     "machine": machine_alias,
-                    "ip": self._runtime_display_identity(machine_alias, repo)[0],
+                    "ip": selected_endpoint,
                     "timestamp": comments_mod.beijing_now_str(),
                 }
                 partial_written = await self._write_lifecycle_with_history(
@@ -5958,21 +6035,35 @@ class DeployController:
                                 remaining_groups, remaining, pr=pr_data,
                             )
                         ),
+                        "",
+                        "如需查询最新进度，执行：",
+                        "`/deploy_status`",
                     ]),
                 )
                 return True
 
             # All components deployed -> durable testing state FIRST
             state["status"] = "testing"
+            if "testing_started_at" not in state:
+                state["testing_started_at"] = utc_now()
             state.pop("acceptance_request", None)
 
             # Build testing markdown WITHOUT advisory case result
+            testing_blocked_hint = await self._testing_blocked_hint(
+                state, repo, pr_number,
+            )
             testing_markdown = comments_mod.testing(
                 repo, pr_number, pr_head, case_result="",
                 deployments=self._enrich_deployments_for_render(state.get("deployments", []), repo),
                 components=state.get("components", []),
                 deployments_complete=(bool(all_component_ids)
                                       and all_component_ids.issubset(deployed_component_ids)),
+                upload_public_base_url=self._upload_public_base_url(),
+                machine_owners=self._current_round_machine_owners(state, repo),
+                blocked_hint=testing_blocked_hint,
+                cos_log_download_url=state.get("cos_log_download_url", ""),
+                direct_approved=not self._deployment_request_was_submitted(state),
+                runtime_blocked=bool(testing_blocked_hint),
             )
             # The LAST machine also gets its own per-machine history event,
             # mirroring the partial-coverage path, so every successful machine
@@ -5980,7 +6071,7 @@ class DeployController:
             last_machine_event = {
                 "event": f"Machine `{machine_alias}` deployed",
                 "machine": machine_alias,
-                "ip": self._runtime_display_identity(machine_alias, repo)[0],
+                "ip": selected_endpoint,
                 "timestamp": comments_mod.beijing_now_str(),
             }
             event_all = {
@@ -6009,16 +6100,13 @@ class DeployController:
                     ),
                 )
             await self._project_status_best_effort(repo, pr_number, "testing")
-            upload_url = await self._current_testing_upload_url(
-                repo, pr_number, head_sha=pr_head,
-                round_id=round_id_for_state(state),
-                approval_comment_id=comment_id,
-            )
-            upload_message = (
-                f"可选上传测试视频或图片，方便验收人了解实际效果：[打开固定上传页面](<{upload_url}>)。"
-                if upload_url else
-                "测试视频或图片上传完全可选；公共上传入口暂时不可用时不影响测试和验收，"
-                "恢复后 PR Summary 会出现同一个固定链接。"
+            next_action_lines = comments_mod.stage_next_action_lines(
+                "testing", repo=repo, pr_number=pr_number,
+                upload_public_base_url=self._upload_public_base_url(),
+                machine_owners=self._current_round_machine_owners(state, repo),
+                blocked_hint=await self._testing_blocked_hint(
+                    state, repo, pr_number,
+                ),
             )
             await self._post_bound_notice(
                 repo, pr_number, head_sha=pr_head,
@@ -6026,9 +6114,9 @@ class DeployController:
                 topic="deployment-complete-testing-next",
                 expected_command_kind="approve_deploy",
                 result="accepted",
-                message=(f"部署已完成，现在可以开始测试。\n\n"
-                         f"{upload_message}\n\n"
-                         "测试完成后，请发送 `/request_acceptance` 提交验收。"),
+                message=("部署已完成。\n\n" + "\n".join(
+                    self._with_status_lookup(next_action_lines)
+                )),
             )
 
             return True
@@ -6371,12 +6459,28 @@ class DeployController:
                 "cos_bundle_sha256": uploaded["sha256"],
                 "cos_bundle_size": uploaded["size"],
                 "cos_download_url": download_url,
+                "direct_approved": self._deployment_request_skipped(state),
             }
             if result == "pass":
+                # Rendering needs the live PR title for the TEST ONLY marker.
+                # Previously this path referenced ``pr`` that was never bound,
+                # which raised NameError and silently skipped the rebind, so the
+                # uploaded COS metadata was never persisted into the terminal
+                # state. Fetch it here; a read failure must not fabricate the
+                # marker.
+                try:
+                    terminal_pr = await self.proxy.get_pr(repo, pr_number)
+                except Exception:
+                    terminal_pr = None
                 markdown = comments_mod.succeeded_comment(
                     repo, pr_number, head,
                     deployments=self._enrich_deployments_for_render(state["deployments"], repo),
-                    components=state["components"], **render_kwargs,
+                    components=state["components"],
+                    blocked_hint=await self._testing_blocked_hint(
+                        state, repo, pr_number, allow_live_probe=False,
+                    ),
+                    **render_kwargs,
+                    is_test_pr=self._is_test_only_pr(terminal_pr),
                 )
             else:
                 markdown = comments_mod.failed_comment(
@@ -6509,6 +6613,10 @@ class DeployController:
                 acceptance_reviewers_configured=reviewers_configured,
                 acceptance_reviewers=eligible_reviewers,
                 evidence_url=evidence_url,
+                upload_public_base_url=self._upload_public_base_url(),
+                machine_owners=self._current_round_machine_owners(state, repo),
+                cos_log_download_url=state.get("cos_log_download_url", ""),
+                direct_approved=not self._deployment_request_was_submitted(state),
             )
             is_test_pr = self._is_test_only_pr(pr)
             if is_test_pr:
@@ -6518,9 +6626,11 @@ class DeployController:
                     repo, pr, reviewers_configured, eligible_reviewers,
                 )
                 if eligible_reviewers:
-                    record_test_instruction = (
-                        f"测试阶段请由 @{eligible_reviewers[0]} 执行 `/record_test result=pass` 或 `/record_test result=fail`。"
-                    )
+                    record_test_instruction = "\n".join([
+                        f"测试阶段请由 {eligible_reviewers[0]} 记录结果：",
+                        "`/record_test result=pass`",
+                        "`/record_test result=fail`",
+                    ])
                 else:
                     test_account_display = f"当前测试账号 {pr_author}" if pr_author else "当前 PR 作者"
                     record_test_instruction = (
@@ -6543,11 +6653,15 @@ class DeployController:
                     else:
                         markdown = markdown.rstrip() + "\n\n" + notice
             else:
-                record_test_instruction = (
-                    "请由验收账号执行 `/record_test result=pass` 或 `/record_test result=fail`。"
-                    if reviewers_configured else
-                    "配置有效的验收账号后，验收人才能执行 `/record_test result=pass` 或 `/record_test result=fail`。"
-                )
+                record_test_instruction = "\n".join([
+                    "请由验收账号记录结果：",
+                    "`/record_test result=pass`",
+                    "`/record_test result=fail`",
+                ]) if reviewers_configured else "\n".join([
+                    "配置有效的验收账号后，验收人才能记录结果：",
+                    "`/record_test result=pass`",
+                    "`/record_test result=fail`",
+                ])
             event = None
             if not refresh_pending_request:
                 event = {
@@ -6573,42 +6687,18 @@ class DeployController:
             reviewer_notice = self._acceptance_reviewer_guidance(
                 repo, pr, reviewers_configured, eligible_reviewers,
             )
-            if is_test_pr:
-                pr_user = pr.get("user", {}) if isinstance(pr, dict) else {}
-                pr_author = (pr_user.get("login") or "").strip() if isinstance(pr_user, dict) else ""
-                if eligible_reviewers:
-                    next_action = (
-                        f"请 @{eligible_reviewers[0]} 检查本轮证据和实际部署效果，确认是否符合 PR 需求、"
-                        "是否存在阻塞问题，然后执行 `/record_test result=pass` 或 "
-                        "`/record_test result=fail`。"
-                    )
-                else:
-                    test_account_display = f"当前测试账号 {pr_author}" if pr_author else "当前 PR 作者"
-                    next_action = (
-                        f"{test_account_display} 没有验收权限，不能执行 `/record_test`。"
-                        "请联系仓库维护者将测试账号加入验收名单后重试。"
-                    )
-            else:
-                next_action = (
-                    "请验收人 " + " ".join(f"@{r}" for r in eligible_reviewers) + " 检查本轮证据和实际部署效果，确认是否符合 PR 需求、"
-                    "是否存在阻塞问题，然后执行 `/record_test result=pass` 或 "
-                    "`/record_test result=fail`。"
-                    if (reviewers_configured and eligible_reviewers) else
-                    ("请验收人检查本轮证据和实际部署效果，确认是否符合 PR 需求、"
-                     "是否存在阻塞问题，然后执行 `/record_test result=pass` 或 "
-                     "`/record_test result=fail`。"
-                     if reviewers_configured else
-                     "当前仓库还没有可用的验收账号，请联系仓库维护者配置；"
-                     "配置后验收人即可执行 `/record_test result=pass` 或 "
-                     "`/record_test result=fail`。")
-                )
-            evidence_location = (
-                f"本轮测试视频或图片（可选）：[打开固定上传页面](<{evidence_url}>)，"
-                "也可在 PR Summary 的测试证据区域查看。"
-                if evidence_url else
-                "本轮测试视频或图片为可选上传；请查看 PR Summary 的测试证据区域，"
-                "公共上传入口恢复后会出现同一个固定链接。"
+            stage_lines = comments_mod.stage_next_action_lines(
+                "acceptance-required", repo=repo, pr_number=pr_number,
+                upload_public_base_url=self._upload_public_base_url(),
+                acceptance_reviewers=eligible_reviewers,
+                reviewers_configured=reviewers_configured,
             )
+            # The @-mention notice above already names the reviewers; keep the
+            # actionable commands without repeating the plain-name account line.
+            action_lines = [
+                line for line in stage_lines
+                if not line.startswith("当前可验收账号：")
+            ]
             await self._post_bound_notice(
                 repo, pr_number, head_sha=head, round_id=round_id,
                 comment_id=comment_id, topic="acceptance-requested",
@@ -6618,9 +6708,13 @@ class DeployController:
                     "\n\n".join((
                         "验收申请已经提交，本轮测试的验收现在开始。",
                         reviewer_notice,
-                        evidence_location,
                     )),
-                    next_action,
+                    "\n".join([
+                        *action_lines,
+                        "",
+                        "如需查询最新进度，执行：",
+                        "`/deploy_status`",
+                    ]),
                 ),
             )
             return True
@@ -6796,6 +6890,11 @@ class DeployController:
             render_cos = metadata if self._valid_cos_metadata(repo, pr_number, pr_head, metadata) else {}
 
             # Persist the business verdict before any COS or runtime-log request.
+            # Carry this round's request provenance across the command
+            # replacement: ``record_test`` must not erase whether
+            # ``/request_deploy`` was submitted. An unknown legacy fact stays
+            # unknown rather than being invented.
+            request_fact = self._deployment_request_submitted_fact(state)
             state["status"] = "succeeded" if result == "pass" else "failed"
             state["test_result"] = "pass" if result == "pass" else "fail"
             state["command"] = {
@@ -6804,6 +6903,8 @@ class DeployController:
                 "phase": "completed",
                 "args": {"result": result, "summary": summary, "actor": actor},
             }
+            if request_fact is not None:
+                state["deployment_request_submitted"] = request_fact
             state["last_processed_comment_id"] = comment_id
             acceptance_request = copy.deepcopy(state.get("acceptance_request", {}))
             acceptance_request.update({
@@ -6817,6 +6918,12 @@ class DeployController:
             })
             state["acceptance_request"] = acceptance_request
 
+            # Compute the terminal guidance inputs once so the Summary and the
+            # independent notification derive identical next-step wording.
+            terminal_blocked_hint = await self._testing_blocked_hint(
+                state, repo, pr_number, allow_live_probe=False,
+            )
+            terminal_test_only = self._is_test_only_pr(pr_data)
             # Write the terminal visible lifecycle comment
             if result == "pass":
                 enriched = self._enrich_deployments_for_render(
@@ -6826,9 +6933,12 @@ class DeployController:
                     repo, pr_number, pr_head,
                     deployments=enriched,
                     components=state.get("components", []),
+                    blocked_hint=terminal_blocked_hint,
                     cos_object_key=str(render_cos.get("object_key", "") or ""),
                     cos_bundle_sha256=str(render_cos.get("sha256", "") or ""),
                     cos_bundle_size=int(render_cos.get("size", 0) or 0),
+                    is_test_pr=terminal_test_only,
+                    direct_approved=self._deployment_request_skipped(state),
                 )
                 event = {
                     "event": "Test recorded",
@@ -6843,6 +6953,7 @@ class DeployController:
                     cos_bundle_sha256=str(render_cos.get("sha256", "") or ""),
                     cos_bundle_size=int(render_cos.get("size", 0) or 0),
                     failed_stage="acceptance",
+                    direct_approved=self._deployment_request_skipped(state),
                 )
                 event = {
                     "event": "Test recorded",
@@ -6866,11 +6977,13 @@ class DeployController:
             except Exception as exc:
                 logger.warning("record_test label projection %s#%s exception=%s",
                                repo, pr_number, type(exc).__name__)
-            next_step = (
-                "本轮验收已通过，可以按仓库正常的 PR 流程继续审阅和合并。"
-                if result == "pass" else
-                "本轮验收未通过。请先修复问题并更新 PR，等新的审核和构建完成后再重新部署和验收。"
-            )
+            next_step = "\n".join(comments_mod.stage_next_action_lines(
+                "succeeded" if result == "pass" else "failed",
+                repo=repo, pr_number=pr_number,
+                failed_stage="acceptance",
+                blocked_hint=terminal_blocked_hint,
+                test_only=terminal_test_only,
+            ))
             await self._post_bound_notice(
                 repo, pr_number, head_sha=pr_head,
                 round_id=round_id_for_state(state), comment_id=comment_id,
@@ -6959,8 +7072,68 @@ class DeployController:
                         "\n\n本轮测试证据：[打开证据下载页面]"
                         f"(<{cos_download_url}>)。"
                     )
+            try:
+                next_step = await self._lifecycle_next_action_guidance(
+                    repo, pr_number,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "deploy-status next action unavailable %s#%s exception=%s",
+                    repo, pr_number, type(exc).__name__,
+                )
+                try:
+                    status_pr = await self.proxy.get_pr(repo, pr_number)
+                except Exception:
+                    status_pr = None
+                status_pr_head = (
+                    status_pr.get("head") if isinstance(status_pr, dict) else None
+                )
+                status_pr_base = (
+                    status_pr.get("base") if isinstance(status_pr, dict) else None
+                )
+                status_pr_base_repo = (
+                    status_pr_base.get("repo")
+                    if isinstance(status_pr_base, dict) else None
+                )
+                status_pr_test_only = (
+                    not isinstance(status_pr, dict)
+                    or status_pr.get("state") != "open"
+                    or status_pr.get("merged") is True
+                    or status_pr.get("draft") is True
+                    or not isinstance(status_pr_head, dict)
+                    or status_pr_head.get("sha") != state.get("head_sha")
+                    or not isinstance(status_pr_base_repo, dict)
+                    or str(status_pr_base_repo.get("full_name", "")).casefold()
+                    != repo.casefold()
+                    or self._is_test_only_pr(status_pr)
+                )
+                try:
+                    reviewers_configured, acceptance_reviewers = (
+                        self._eligible_acceptance_reviewers(repo, status_pr)
+                    )
+                except Exception:
+                    reviewers_configured, acceptance_reviewers = False, []
+                next_step = "\n".join(comments_mod.stage_next_action_lines(
+                    status if isinstance(status, str) else "",
+                    repo=repo, pr_number=pr_number,
+                    upload_public_base_url=self._upload_public_base_url(),
+                    machine_owners=self._current_round_machine_owners(state, repo),
+                    acceptance_reviewers=acceptance_reviewers,
+                    reviewers_configured=reviewers_configured,
+                    acceptance_pending=(
+                        status == "testing"
+                        and self._acceptance_request_is_pending(state)
+                    ),
+                    blocked_hint=await self._testing_blocked_hint(
+                        state, repo, pr_number,
+                    ),
+                    test_only=status_pr_test_only,
+                ))
+            message = (
+                f"{lead}\n\n{next_step}" if next_step else lead
+            )
             await self._post_command_reply(
-                repo, pr_number, comment_id, lead, topic="deploy-status",
+                repo, pr_number, comment_id, message, topic="deploy-status",
             )
             return True
         except Exception as e:
@@ -9295,6 +9468,251 @@ class DeployController:
             machine = None
         return primary_ip, self._machine_command_selector(alias, repo), owners
 
+    def _upload_public_base_url(self) -> str:
+        """Return the one configured stable upload origin for every surface."""
+        configured = str(
+            getattr(self.config, "evidence_public_base_url", "") or "",
+        ).rstrip("/")
+        return configured if is_evidence_ingress_url(configured) else ""
+
+    def _recover_testing_started_at_from_history(self, visible_markdown: str, round_started_at: str, head_sha: str = "", round_id: str = "") -> str:
+        """Recover testing_started_at from the visible History deploy-complete event.
+
+        The generated History is a flat, newest-first list of
+        ``#### <Beijing time> — <title>`` events inside the visible-history
+        marker block; it is not grouped by round. The authoritative moment
+        testing began is the current round's ``All components deployed``
+        event, whose body carries ``Lifecycle: `deploy-requested` → `testing```.
+
+        To belong to *this* round the event must:
+        - live inside the visible-history block of the current comment,
+        - carry the trusted deploy-complete title and transition,
+        - have a timestamp at or after ``round_started_at`` (compared in UTC),
+        - not be in the future.
+
+        When no such event can be confirmed, return "" — never fabricate a
+        test time from ``round_started_at`` or from a previous round's event.
+        """
+        if not isinstance(visible_markdown, str) or not visible_markdown:
+            return ""
+        import re as _re
+        from datetime import datetime, timezone, timedelta
+
+        # A supplied round_id must belong to this head; otherwise the caller
+        # is looking at mismatched state and nothing can be trusted.
+        if head_sha and round_id and not round_id.startswith(head_sha + "-"):
+            return ""
+
+        start_marker = "<!-- deploy-approval-visible-history:start -->"
+        end_marker = "<!-- deploy-approval-visible-history:end -->"
+        start = visible_markdown.find(start_marker)
+        if start < 0:
+            return ""
+        end = visible_markdown.find(end_marker, start + len(start_marker))
+        if end < 0 or end <= start:
+            return ""
+        history = visible_markdown[start + len(start_marker):end]
+
+        # Round lower bound in UTC (round_started_at is stored as ISO/Z).
+        round_start_dt = None
+        if isinstance(round_started_at, str) and round_started_at:
+            try:
+                round_start_dt = datetime.fromisoformat(
+                    round_started_at.replace("Z", "+00:00"),
+                )
+                if round_start_dt.tzinfo is None:
+                    round_start_dt = round_start_dt.replace(tzinfo=timezone.utc)
+            except ValueError:
+                round_start_dt = None
+
+        beijing = timezone(timedelta(hours=8))
+        now_utc = datetime.now(timezone.utc)
+        transition = _re.compile(
+            r"\*\*Lifecycle:\*\*\s*`deploy-requested`\s*→\s*`testing`",
+        )
+        event_pattern = _re.compile(
+            r"####\s+(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})\s+—\s+(.*)",
+        )
+        matches = list(event_pattern.finditer(history))
+        candidates: list[datetime] = []
+        for index, match in enumerate(matches):
+            title = match.group(2).strip()
+            if title != "All components deployed":
+                continue
+            segment_end = (matches[index + 1].start()
+                           if index + 1 < len(matches) else len(history))
+            segment = history[match.start():segment_end]
+            if not transition.search(segment):
+                continue
+            try:
+                event_dt = datetime.strptime(
+                    match.group(1), "%Y-%m-%d %H:%M:%S",
+                ).replace(tzinfo=beijing).astimezone(timezone.utc)
+            except ValueError:
+                continue
+            if event_dt > now_utc:
+                continue
+            if round_start_dt is not None and event_dt < round_start_dt:
+                # Belongs to a previous round; cannot be this round's start.
+                continue
+            candidates.append(event_dt)
+        if not candidates:
+            return ""
+        # Within one round there is exactly one transition; pick the earliest
+        # candidate so a duplicated event never shifts the start forward.
+        chosen = min(candidates)
+        return chosen.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def _current_round_machine_owners(self, state: dict | None, repo: str) -> list[str]:
+        """Return actual deployed-machine owners so the Summary names them."""
+        if not isinstance(state, dict):
+            return []
+        owners: list[str] = []
+        seen: set[str] = set()
+        for dep in state.get("deployments", []):
+            if not isinstance(dep, dict) or dep.get("phase") != "deployed":
+                continue
+            alias = str(dep.get("machine", "") or "").strip()
+            if not alias:
+                continue
+            try:
+                _, _, machine_owners = self._runtime_display_identity(alias, repo)
+            except Exception:
+                machine_owners = []
+            for owner in machine_owners:
+                if not isinstance(owner, str):
+                    continue
+                login = owner.strip().lstrip("@")
+                if (not login or login.casefold() in seen
+                        or _LOGIN_RE.fullmatch(login) is None
+                        or login.casefold().endswith("[bot]")):
+                    continue
+                seen.add(login.casefold())
+                owners.append(login)
+        return owners
+
+    @staticmethod
+    def _with_status_lookup(lines: list[str]) -> list[str]:
+        """Append the standard status lookup unless the hint already has one."""
+        if any("/deploy_status" in line for line in lines):
+            return list(lines)
+        return [*lines, "", "如需查询最新进度，执行：", "`/deploy_status`"]
+
+    async def _testing_blocked_hint(
+        self, state: dict | None, repo: str = "", pr_number: int = 0,
+        *, allow_live_probe: bool = True,
+    ) -> str:
+        """Explain a pending runtime precondition before acceptance.
+
+        Priority is fixed for testing/acceptance-required/succeeded: a
+        confirmed running-image mismatch wins and lists the approved image,
+        the observed image, the machine and its owners plus every currently
+        verified re-approval command. An unreachable machine, an unconfirmed
+        device identity or an uncertain result explains only the reason and
+        points at ``/deploy_status``. While any block applies, the caller must
+        not recommend application for acceptance, recording a result, or
+        merging.
+        """
+        if not isinstance(state, dict):
+            return ""
+        required_ids = {
+            component.get("component_id") for component in state.get("components", [])
+            if isinstance(component, dict)
+            and isinstance(component.get("component_id"), str)
+            and component.get("component_id")
+        } if isinstance(state.get("components"), list) else set()
+        # Only this round's deployed components can block acceptance; a stale
+        # check for a component no longer in the round must not hold it back.
+        drift = [
+            check for check in self._confirmed_runtime_drift(state)
+            if not required_ids or check.get("component_id") in required_ids
+        ]
+        identity = [
+            check for check in self._runtime_identity_unconfirmed(state)
+            if not required_ids or check.get("component_id") in required_ids
+        ]
+        unreadable = [
+            check for check in state.get("runtime_checks", [])
+            if isinstance(check, dict)
+            and check.get("status") in {"unavailable", "not_running"}
+            and (not required_ids or check.get("component_id") in required_ids)
+        ]
+        command = state.get("command", {})
+        phase = command.get("phase") if isinstance(command, dict) else ""
+        if (not drift and not identity and not unreadable
+                and phase not in {"executing", "uncertain"}):
+            return ""
+        if drift:
+            lines = ["最近的检查记录显示运行镜像与本轮批准镜像不一致，需要重新部署。"]
+            lines.extend(self._runtime_mismatch_detail_lines(state, drift))
+            lines.extend(self._runtime_drift_owner_lines(drift, repo))
+            commands: list[str] = []
+            if repo:
+                try:
+                    commands = list(dict.fromkeys(await self._runtime_drift_command_lines(
+                        state, repo, pr_number=pr_number,
+                        allow_live_probe=allow_live_probe,
+                    )))
+                except Exception:
+                    commands = []
+            if commands:
+                lines.extend([
+                    "",
+                    "可以直接按当前已验证的机器 IP 执行重新审批命令：",
+                    *[f"`{line}`" for line in commands],
+                ])
+            else:
+                lines.extend([
+                    "",
+                    "当前没有通过仓库授权、设备身份和 Agent Core 验证的可用地址，"
+                    "暂时不能生成重新审批命令。",
+                ])
+            lines.extend([
+                "",
+                "申请部署是可选步骤，不是审批前提；如需申请，由 PR 作者执行：",
+                "`/request_deploy`",
+                "",
+                "确认镜像一致前不能申请验收、记录验收结果或合并。",
+                "如需查询最新机器状态，执行：",
+                "`/deploy_status`",
+            ])
+            return "\n".join(lines)
+        if identity:
+            return (
+                "历史部署的设备身份需要重新确认，确认前不能申请验收或记录验收结果。"
+                "\n如需查询最新机器状态，执行：\n`/deploy_status`"
+            )
+        if unreadable:
+            lines = ["暂时无法确认机器上的实际运行镜像，需要先恢复读取。"]
+            seen: set[tuple[str, str, str]] = set()
+            for check in unreadable:
+                alias = str(check.get("machine", "") or "")
+                ip_value = self._canonical_primary_ipv4(check.get("ip", ""))
+                status = str(check.get("status", "") or "")
+                key = (alias, ip_value, status)
+                if not alias or key in seen:
+                    continue
+                seen.add(key)
+                reason = (
+                    "机器暂时无法连接" if status == "unavailable"
+                    else "目标组件当前没有运行"
+                )
+                address = f"（IP：`{comments_mod._escape(ip_value)}`）" if ip_value else ""
+                lines.append(
+                    f"- 机器 `{comments_mod._escape(alias)}`{address}：{reason}。"
+                )
+            lines.extend([
+                "",
+                "确认前不能申请验收、记录验收结果或合并。",
+                "如需查询最新机器状态，执行：",
+                "`/deploy_status`",
+            ])
+            return "\n".join(lines)
+        return (
+            "部署结果还在确认中，确认前不能申请验收或记录验收结果。"
+            "\n如需查询最新结果，执行：\n`/deploy_status`"
+        )
+
     def _machine_command_uses_primary_ip(self, alias: str, repo: str) -> bool:
         primary_ip, selector, _ = self._runtime_display_identity(alias, repo)
         if not primary_ip or selector != primary_ip:
@@ -9434,16 +9852,16 @@ class DeployController:
             else:
                 result = "暂时无法确认运行镜像，因此不能判断是否需要重新部署"
             line = f"- 机器 `{alias}`（主 IP：`{primary_ip or '未记录'}`），负责人：{owner_text}；{result}"
+            lines.append(line)
             if "mismatch" in statuses:
                 if selectors:
-                    commands = "、".join(
-                        f"`/approve_deploy machine={selector}`"
+                    lines.append("  直接重新审批（无需先申请部署，按以下验证过的地址执行）：")
+                    lines.extend(
+                        f"  `/approve_deploy machine={selector}`"
                         for selector in sorted(set(selectors))
                     )
-                    line += f"；直接重新审批：{commands}；`/request_deploy` 可选，不是前提"
                 else:
-                    line += "；当前无法确认安全的审批命令，请等待状态检查恢复"
-            lines.append(line)
+                    lines.append("  当前无法确认安全的审批命令，请等待状态检查恢复")
             for check in machine_checks:
                 component = component_by_id.get(check.get("component_id"))
                 if (not isinstance(component, dict)
@@ -10237,7 +10655,7 @@ class DeployController:
         actor_lower = actor.strip().casefold() if isinstance(actor, str) else ""
         if not actor_lower or actor_lower not in valid_reviewers:
             raise PolicyError(
-                f"只有当前仓库 `{repo}` 验收名单中的账号可以执行 `/record_test`。"
+                f"只有当前仓库 `{repo}` 验收名单中的账号可以记录测试结果。"
             )
         request = state.get("acceptance_request")
         try:
@@ -10896,6 +11314,7 @@ class DeployController:
         )
         runtime_machine_groups = kwargs.pop("_runtime_machine_groups", None)
         mention_owners = kwargs.pop("_mention_owners", False)
+        direct_approved = bool(kwargs.pop("_direct_approved", False))
         if display_status == "deploy-requested" and not suppress_approval_commands:
             if machine_groups_verified and isinstance(machine_groups, list):
                 command_groups = machine_groups
@@ -10969,6 +11388,7 @@ class DeployController:
             supports_display_status = False
             parameters = {}
         render_kwargs = dict(kwargs)
+        render_kwargs.setdefault("direct_approved", direct_approved)
         approval_machine_scope = self._approval_machine_scope_alias()
         if approval_machine_scope is not None:
             render_kwargs["approval_machine_scope"] = approval_machine_scope
@@ -11259,16 +11679,38 @@ class DeployController:
         )
 
     @staticmethod
-    def _deployment_request_was_submitted(state: dict) -> bool:
-        """Read persisted request provenance, with a status-based legacy fallback."""
-        command = state.get("command", {}) if isinstance(state, dict) else {}
+    def _deployment_request_submitted_fact(state: dict) -> bool | None:
+        """Return the round's request fact, or ``None`` when it is unknowable.
+
+        Legacy rounds finalized before the durable field existed have no
+        recoverable fact; callers must not invent "skipped" for them.
+        """
+        if not isinstance(state, dict):
+            return None
+        durable = state.get("deployment_request_submitted")
+        if type(durable) is bool:
+            return durable
+        command = state.get("command", {})
         args = command.get("args", {}) if isinstance(command, dict) else {}
         submitted = args.get("deployment_request_submitted") if isinstance(args, dict) else None
         if type(submitted) is bool:
             return submitted
-        return isinstance(state, dict) and state.get("status") in {
-            "deploy-requested", "deploying",
-        }
+        if isinstance(command, dict) and command.get("kind") == "request_deploy":
+            return True
+        if state.get("status") in {"deploy-requested", "deploying"}:
+            return True
+        return None
+
+    @classmethod
+    def _deployment_request_was_submitted(cls, state: dict) -> bool:
+        """Boolean provenance for in-flight guidance (unknown reads as submitted)."""
+        fact = cls._deployment_request_submitted_fact(state)
+        return True if fact is None else fact
+
+    @classmethod
+    def _deployment_request_skipped(cls, state: dict) -> bool:
+        """True only when the round proves no ``/request_deploy`` was submitted."""
+        return cls._deployment_request_submitted_fact(state) is False
 
     @classmethod
     def _approval_retry_status(cls, state: dict) -> str:
@@ -11345,6 +11787,7 @@ class DeployController:
             machine_groups=machine_groups,
             components=remaining,
             approval_machine_scope=self._approval_machine_scope_alias(),
+            direct_approved=not self._deployment_request_was_submitted(state),
         )
         markdown = self._require_explicit_ip_for_multiple_full_machines(
             markdown, machine_groups, remaining,
@@ -11404,10 +11847,9 @@ class DeployController:
             display_status=status, test_only=test_only,
             gate_note=progress_notes, deployments=deployments,
             _suppress_approval_commands=command_pending,
+            _direct_approved=self._deployment_request_skipped(state),
             _machine_projection_state=state,
         )
-        if status == "deploying" and not self._deployment_request_was_submitted(state):
-            markdown = self._mark_request_step_not_submitted(markdown)
         return markdown
 
     @staticmethod
@@ -11814,6 +12256,103 @@ class DeployController:
             index += 1
         return "\n".join(result).strip()
 
+    def _acceptance_next_action_text(
+        self, repo: str, pr: dict | None, reviewers_configured: bool,
+        eligible_reviewers: list[str], fresh_next_action: str,
+    ) -> str:
+        """Return pending-acceptance guidance that keeps the upload link.
+
+        The rendered pending Summary already carries the reviewer line and the
+        separate ``/record_test`` commands; this only refreshes the upload
+        follow-up from the freshly generated Summary so the fixed link never
+        disappears on a projection rewrite.
+        """
+        upload_lines = [
+            line for line in fresh_next_action.splitlines()
+            if line.strip() and "上传测试视频或图片" in line
+        ]
+        guidance = self._acceptance_reviewer_guidance(
+            repo, pr, reviewers_configured, eligible_reviewers, mention=False,
+        )
+        lines = ["机器已经部署，本轮测试也已完成，现在等待验收。", "", guidance]
+        if eligible_reviewers:
+            lines.extend([
+                "",
+                "请由上述验收人检查测试证据和实际部署效果，然后记录结果：",
+                "`/record_test result=pass`",
+                "`/record_test result=fail`",
+            ])
+        else:
+            lines.extend([
+                "",
+                "当前没有可用的验收账号，暂时无法验收；"
+                "请联系仓库维护者检查验收账号。",
+                "如需查询最新进度，执行：",
+                "`/deploy_status`",
+            ])
+        lines.extend(upload_lines)
+        return "\n".join(lines)
+
+    @staticmethod
+    def _replace_next_action_body(markdown: str, content: str) -> str:
+        """Replace the guidance body of the one Next-action section.
+
+        The rendered stage guidance is placed at the start of the body, and
+        the Summary's runtime marker interval is preserved verbatim after it,
+        separated by a blank line. The newline that follows the ``###``
+        heading and the newline(s) before the next section are always kept,
+        so the heading never fuses with body text and the marker pair is
+        never duplicated or orphaned.
+        """
+        bounds = comments_mod._next_action_body_bounds(markdown)
+        if bounds is None:
+            return markdown
+        body_start, body_end = bounds
+        body = markdown[body_start:body_end]
+        markers_valid, marker_span = comments_mod._runtime_marker_span(body)
+        newline = "\r\n" if "\r\n" in markdown else "\n"
+        separator = newline + newline
+        # Preserve the exact whitespace that preceded body_end (newlines
+        # separating this section from the next one).
+        trailing = body[len(body.rstrip("\r\n")):]
+        leading = body[:len(body) - len(body.lstrip("\r\n"))]
+        if markers_valid and marker_span is not None:
+            start, end = marker_span
+            marker_interval = body[start:end]
+            # New body = guidance + blank line + complete marker interval.
+            # The marker interval text (including its own embedded newlines)
+            # is preserved byte-for-byte.
+            guidance = content.strip("\r\n")
+            updated_body = (
+                leading
+                + guidance
+                + separator
+                + marker_interval
+                + trailing
+            )
+            return markdown[:body_start] + updated_body + markdown[body_end:]
+        # No marker in body. If a runtime marker pair exists OUTSIDE the
+        # Next action it is malformed; never duplicate or relocate it — fail
+        # closed and leave the Summary untouched.
+        outside = (markdown[:body_start], markdown[body_end:])
+        runtime_markers = (
+            comments_mod._RUNTIME_CHECKS_START, comments_mod._RUNTIME_CHECKS_END,
+            comments_mod._LEGACY_RUNTIME_CHECKS_START,
+            comments_mod._LEGACY_RUNTIME_CHECKS_END,
+        )
+        if any(marker in part for marker in runtime_markers for part in outside):
+            return markdown
+        # Plain guidance only: keep one blank line after the heading and the
+        # exact trailing separator before the next section.
+        guidance = content.strip("\r\n")
+        updated_body = leading + guidance + trailing
+        if not updated_body.endswith(("\n", "\r")) and trailing == "":
+            # Nothing after this section; match the original trailing newline
+            # convention of the whole comment.
+            if markdown.endswith(("\n", "\r")):
+                updated_body += newline
+        return markdown[:body_start] + updated_body + markdown[body_end:]
+
     async def _render_evidence_projection(self, repo, pr_number, state, visible):
         evidence_service = getattr(self, "evidence_service", None)
         schedule_backfill = getattr(
@@ -12100,11 +12639,26 @@ class DeployController:
             )
             for row in current_rows
         )
+        # Compute the current round's runtime block once, before either the
+        # Workflow or the Next-action guidance is rendered, so both share one
+        # authoritative result. No live probe here beyond the existing scan.
+        fresh_testing_hint = ""
+        if state.get("status") == "testing":
+            fresh_testing_hint = await self._testing_blocked_hint(
+                state, repo, pr_number,
+            )
         if state.get("status") == "testing":
             component_ids = {c.get("component_id") for c in state.get("components", [])
                              if isinstance(c, dict) and c.get("component_id")}
             deployed_ids = _component_id_set(state.get("deployments", []))
             deployments_complete = bool(component_ids) and component_ids.issubset(deployed_ids)
+            # P1-2: When no deployment request was submitted but deployment
+            # is already complete, step 3 is "skipped (optional)".
+            direct_approved = (
+                self._deployment_request_skipped(state)
+                and deployments_complete
+                and state.get("status") in ("testing", "deploy-ready")
+            )
             workflow = comments_mod._workflow_lines(
                 "testing", evidence_complete=confirmed_current,
                 deployments_complete=deployments_complete,
@@ -12115,9 +12669,12 @@ class DeployController:
                     and state.get("command", {}).get("args", {}).get("result")
                     == state.get("test_result")
                 ),
+                direct_approved=direct_approved,
+                runtime_blocked=bool(fresh_testing_hint),
             )
             visible = self._replace_markdown_section(
-                visible, "### Workflow", workflow, "### Next action",
+                visible, "### Workflow", workflow,
+                f"### {comments_mod.NEXT_ACTION_TITLE}",
             )
         # Presentation flags are deliberately ephemeral. Hidden state has a
         # strict schema and must never learn about browser feature config.
@@ -12138,6 +12695,8 @@ class DeployController:
             raise GitHubStateProxyError(
                 "Evidence projection could not verify current PR head",
             )
+        fresh_testing = ""
+        acceptance_pending = False
         if state.get("status") == "testing":
             acceptance = state.get("acceptance_request")
             acceptance_pending = (
@@ -12160,70 +12719,37 @@ class DeployController:
                 acceptance_pending=acceptance_pending,
                 acceptance_reviewers_configured=reviewers_configured,
                 acceptance_reviewers=([] if acceptance_pending else eligible_reviewers),
+                upload_public_base_url=self._upload_public_base_url(),
+                machine_owners=self._current_round_machine_owners(state, repo),
+                blocked_hint=fresh_testing_hint,
+                cos_log_download_url=state.get("cos_log_download_url", ""),
+                direct_approved=not self._deployment_request_was_submitted(state),
+                runtime_blocked=bool(fresh_testing_hint),
             )
-            action_heading = re.search(r"(?m)^### Next action[ \t]*$", fresh_testing)
-            if action_heading is not None:
-                action_start = action_heading.end()
-                next_template_heading = re.search(
-                    r"(?m)^#{1,6}[ \t]+[^\r\n]+", fresh_testing[action_start:],
+        action_heading = re.search(
+            r"(?m)^### (?:Next action|" + re.escape(comments_mod.NEXT_ACTION_TITLE)
+            + r")[ \t]*$", fresh_testing,
+        )
+        if action_heading is not None:
+            action_start = action_heading.end()
+            next_template_heading = re.search(
+                r"(?m)^#{1,6}[ \t]+[^\r\n]+", fresh_testing[action_start:],
+            )
+            action_end = (action_start + next_template_heading.start()
+                          if next_template_heading else len(fresh_testing))
+            next_action = fresh_testing[action_start:action_end].strip()
+            # A confirmed runtime block must survive the second projection pass:
+            # the fresh Next action is authoritative and is never replaced by
+            # acceptance guidance that would hide the block.
+            if acceptance_pending and not fresh_testing_hint:
+                next_action = self._acceptance_next_action_text(
+                    repo, pr, reviewers_configured, eligible_reviewers,
+                    next_action,
                 )
-                action_end = (action_start + next_template_heading.start()
-                              if next_template_heading else len(fresh_testing))
-                next_action = fresh_testing[action_start:action_end].strip()
-                if acceptance_pending:
-                    reviewer_guidance = self._acceptance_reviewer_guidance(
-                        repo, pr, reviewers_configured, eligible_reviewers,
-                        mention=False,
-                    )
-                    if eligible_reviewers:
-                        record_test_instruction = (
-                            "验收通过执行 `/record_test result=pass`；"
-                            "验收未通过执行 `/record_test result=fail`。"
-                        )
-                    else:
-                        record_test_instruction = (
-                            "当前仓库没有可确认的授权验收账号，请联系仓库维护者配置。"
-                        )
-                    upload_followup = next((
-                        line for line in next_action.splitlines()
-                        if line.startswith("如需补充测试视频或图片，可")
-                    ), "")
-                    next_action = "\n\n".join(
-                        part for part in (
-                            reviewer_guidance, record_test_instruction,
-                            upload_followup,
-                        ) if part
-                    )
-                action_start = visible.find("### Next action")
-                action_content_start = (action_start + len("### Next action")
-                                        if action_start >= 0 else -1)
-                next_heading = "### Current Deployment"
-                if (action_content_start >= 0
-                        and visible.find(next_heading, action_content_start) < 0):
-                    candidates = [
-                        match.start() + action_content_start
-                        for match in re.finditer(
-                            r"(?m)^#{1,6}[ \t]+[^\r\n]+",
-                            visible[action_content_start:],
-                        )
-                    ]
-                    candidates.extend(
-                        position for marker in (
-                            "<!-- evidence-projection:start -->",
-                            VISIBLE_HISTORY_START_MARKER,
-                        )
-                        if (position := visible.find(marker, action_content_start)) >= 0
-                    )
-                    next_heading = (
-                        visible[min(candidates):].splitlines()[0]
-                        if candidates else None
-                    )
-                visible = self._replace_markdown_section(
-                    visible, "### Next action", next_action, next_heading,
-                )
+            visible = self._replace_next_action_body(visible, next_action)
         try:
-            from .evidence_auth import readiness
-            status = readiness(self.config, self.evidence_service)
+            from .evidence_auth import readiness_async
+            status = await readiness_async(self.config, self.evidence_service)
             backend_ready = (status["EVIDENCE_BACKEND_READY"]
                              and callable(getattr(store, "dispatch", None)))
             browser_upload_ready = (
@@ -12629,21 +13155,38 @@ class DeployController:
             return bound
 
         async def bind_log_url(target, head_sha, round_id):
-            metadata = target.get("cos") if isinstance(target.get("cos"), dict) else {}
-            if (not backend_ready or not isinstance(metadata, dict)
-                    or not self._valid_cos_metadata(repo, pr_number, head_sha, metadata)):
-                target.pop("cos_log_download_url", None)
+            """Sign deployment-log URL ONLY from trusted deployment_logs.
+
+            P1-3: Never signs a raw ``state.cos.object_key`` directly.  The
+            cos-metadata path is removed; all log URLs come from the
+            ``deployment_logs`` records verified by ``_trusted_deployment_logs``.
+            """
+            target.pop("cos_log_download_url", None)
+            target.pop("deployment_log_urls", None)
+            deployment_log_urls = {}
+            ready_aliases = []
+            for alias, entry in (target.get("deployment_logs") or {}).items():
+                if (not isinstance(alias, str) or not isinstance(entry, dict)
+                        or entry.get("status") != "ready"
+                        or not entry.get("object_key")):
+                    continue
+                try:
+                    log_url = await stable_cos_url(
+                        entry["object_key"],
+                        entry["object_key"].rsplit("/", 1)[-1] or "deployment.log",
+                    )
+                except Exception:
+                    log_url = ""
+                if log_url:
+                    deployment_log_urls[alias] = log_url
+                    ready_aliases.append(alias)
+            if not deployment_log_urls:
                 return
-            object_key = metadata["object_key"]
-            filename = object_key.rsplit("/", 1)[-1]
-            # Lifecycle COS metadata is persisted only after the existing
-            # upload verification. Reuse or sign a URL from that trusted record
-            # without downloading historical logs again on every projection.
-            url = await stable_cos_url(object_key, filename)
-            if url:
-                target["cos_log_download_url"] = url
-            else:
-                target.pop("cos_log_download_url", None)
+            # Expose every trusted ready machine log so a multi-machine round
+            # does not hide logs behind the first record, while keeping the
+            # first ready log as the single-log display already in use.
+            target["deployment_log_urls"] = deployment_log_urls
+            target["cos_log_download_url"] = deployment_log_urls[ready_aliases[0]]
 
         def remove_attachment_page_download_links(rendered):
             """Keep read-page links and inferred upload dates out of file rows."""
@@ -12679,10 +13222,18 @@ class DeployController:
         if backend_ready and attachment_access_allowed:
             current_rows = await bind_download_capabilities(current_rows, state["head_sha"], current_round)
             render_state["attachments"] = current_rows
-            await bind_log_url(render_state, state["head_sha"], current_round)
+        # Do not retain raw or previously projected log data when evidence access
+        # is unavailable. When access is allowed, validate the records before
+        # signing every trusted machine log.
+        render_state.pop("cos_log_download_url", None)
+        render_state.pop("deployment_log_urls", None)
+        if backend_ready and attachment_access_allowed:
             render_state["deployment_logs"] = self.evidence_service._trusted_deployment_logs(
                 render_state, repo, pr_number, state["head_sha"], current_round,
             )
+            await bind_log_url(render_state, state["head_sha"], current_round)
+        else:
+            render_state["deployment_logs"] = {}
         trusted_archives = []
         testing_statuses = {"testing", "succeeded", "failed"}
         for archive in archives:
@@ -12718,6 +13269,8 @@ class DeployController:
                 continue
             seen_rounds.add(archive["round_id"])
             snapshot = copy.deepcopy(archive["snapshot"])
+            snapshot.pop("cos_log_download_url", None)
+            snapshot.pop("deployment_log_urls", None)
             if backend_ready and attachment_access_allowed:
                 snapshot["log_capability"] = issue_capability(
                     self.config, repo, pr_number, snapshot["head_sha"], archive["round_id"],
@@ -12726,6 +13279,9 @@ class DeployController:
                 snapshot["deployment_logs"] = self.evidence_service._trusted_deployment_logs(
                     snapshot, repo, pr_number, archive["head_sha"], archive["round_id"],
                 )
+                await bind_log_url(snapshot, archive["head_sha"], archive["round_id"])
+            else:
+                snapshot["deployment_logs"] = {}
             snapshot["deployments"] = self._enrich_deployments_for_render(
                 snapshot.get("deployments", []), repo, historical=True,
                 historical_machine_groups=snapshot.get("machine_groups"),
@@ -13066,6 +13622,12 @@ class DeployController:
         replacing only the existing Next action inside the current Summary.
         It does not rebuild the Summary, recreate the Evidence Projection or
         normalize History, and it never appends a lifecycle event.
+
+        However, when critical display fields are missing or clearly broken
+        (Workflow step states, deployment log URLs, testing_started_at), the
+        runtime-only path must NOT persist a degraded Summary.  It falls
+        through to the full projection path below so those fields can be
+        repaired by ``_render_lifecycle_markdown``.
         """
         runtime_checks = state.get("runtime_checks", [])
         display_pr = None
@@ -13088,79 +13650,111 @@ class DeployController:
             if hidden_index < 0:
                 return False
             source_visible = source_body[:hidden_index].rstrip("\n")
-            # Replacing only the Next action keeps every other byte of the
-            # current Summary (Status, Workflow, Evidence, History) intact.
-            projected_visible = await self._render_runtime_checks_for_display(
-                source_visible,
-                runtime_checks if isinstance(runtime_checks, list) else [],
-                state.get("components", []), repo, state.get("status", ""), display_pr,
-                verified_machine_groups,
-            )
-            before_bounds = comments_mod._next_action_body_bounds(source_visible)
-            outside_changed = True
-            if before_bounds is None:
-                # No locatable Next action: the renderer must not have touched
-                # anything at all, otherwise the write would rewrite sections
-                # this path is not allowed to rebuild.
-                outside_changed = projected_visible != source_visible
-            else:
-                source_prefix = source_visible[:before_bounds[0]]
-                next_action_body = source_visible[before_bounds[0]:before_bounds[1]]
-                source_suffix = source_visible[before_bounds[1]:]
-                trailing = next_action_body[len(next_action_body.rstrip("\n")):]
-                if projected_visible.startswith(source_prefix):
-                    rest = projected_visible[len(source_prefix):]
-                    rendered_body = None
-                    if source_suffix and rest.endswith(source_suffix):
-                        rendered_body = rest[:-len(source_suffix)]
-                    elif source_suffix and rest.endswith(source_suffix.lstrip("\n")):
-                        # First runtime insertion into a Summary that had no
-                        # runtime marker consumes the blank line that keeps the
-                        # next section on its own line. The suffix itself is
-                        # otherwise untouched.
-                        rendered_body = rest[:-len(source_suffix.lstrip("\n"))]
-                    elif not source_suffix:
-                        rendered_body = rest
-                    if rendered_body is not None:
-                        # Rebuild as original prefix + rendered Next action
-                        # body + original trailing separator + original
-                        # suffix. Every byte outside Next action is reused
-                        # from the current Summary, never re-rendered.
-                        if trailing and not rendered_body.endswith(trailing):
-                            rendered_body = rendered_body.rstrip("\n") + trailing
-                        projected_visible = (
-                            source_prefix + rendered_body + source_suffix
-                        )
-                        outside_changed = False
-            if outside_changed:
-                # The renderer touched bytes outside Next action. Never persist
-                # that; the next scan retries against a well-formed Summary.
-                logger.warning(
-                    "runtime image projection skipped: rendering would change "
-                    "content outside Next action repo=%s pr=%s",
-                    repo, pr_number,
+            # When the caller passed a fresh render (new_visible_markdown)
+            # that differs from the stale source, force full projection so
+            # the caller's content is actually used instead of discarding it.
+            if new_visible_markdown and new_visible_markdown != source_visible:
+                runtime_projection_only = False
+            # P1-1: When critical display fields are missing or broken, skip
+            # the runtime-only path and fall through to the full projection
+            # so Workflow, deployment logs, and testing time can be rebuilt.
+            missing_field = False
+            if runtime_projection_only:
+                missing_field = (
+                    not state.get("testing_started_at")
+                    or not state.get("deployment_logs")
                 )
-                return False
-            async with self._evidence_lock:
-                if expected_lifecycle_state is not None:
-                    fresh_state = await self.proxy.read_hidden_state(repo, pr_number)
-                    if fresh_state != expected_lifecycle_state:
-                        return False
-                current_pr = await self.proxy.get_pr(repo, pr_number)
-                if (not isinstance(current_pr, dict)
-                        or current_pr.get("state") != "open"
-                        or current_pr.get("merged") or current_pr.get("draft")
-                        or current_pr.get("head", {}).get("sha") != state.get("head_sha")):
-                    return False
-                written = await self.proxy.write_hidden_state(
-                    repo, pr_number, projected_visible, state,
-                    expected_comment=(source_comment["id"], source_body),
+                if not missing_field:
+                    wf_start = source_visible.find("### Workflow")
+                    if wf_start >= 0:
+                        wf_end = len(source_visible)
+                        for marker in ("<!-- evidence-projection:start -->",
+                                       "<!-- deploy-approval-visible-history:start -->"):
+                            m = source_visible.find(marker, wf_start)
+                            if m >= 0:
+                                wf_end = min(wf_end, m)
+                        wf_section = source_visible[wf_start:wf_end]
+                        if wf_section.count("- [") < 5:
+                            missing_field = True
+                if missing_field:
+                    runtime_projection_only = False
+            # Only the runtime-only path may write here. When missing_field
+            # forced a fall-through, control must leave this branch entirely so
+            # the full projection below actually rebuilds the Summary.
+            if runtime_projection_only and not missing_field:
+                # Replacing only the Next action keeps every other byte of the
+                # current Summary (Status, Workflow, Evidence, History) intact.
+                projected_visible = await self._render_runtime_checks_for_display(
+                    source_visible,
+                    runtime_checks if isinstance(runtime_checks, list) else [],
+                    state.get("components", []), repo, state.get("status", ""), display_pr,
+                    verified_machine_groups,
                 )
-                if not isinstance(written, dict):
-                    raise GitHubStateProxyError(
-                        "Lifecycle state write was not confirmed",
+                before_bounds = comments_mod._next_action_body_bounds(source_visible)
+                outside_changed = True
+                if before_bounds is None:
+                    # No locatable Next action: the renderer must not have touched
+                    # anything at all, otherwise the write would rewrite sections
+                    # this path is not allowed to rebuild.
+                    outside_changed = projected_visible != source_visible
+                else:
+                    source_prefix = source_visible[:before_bounds[0]]
+                    next_action_body = source_visible[before_bounds[0]:before_bounds[1]]
+                    source_suffix = source_visible[before_bounds[1]:]
+                    trailing = next_action_body[len(next_action_body.rstrip("\n")):]
+                    if projected_visible.startswith(source_prefix):
+                        rest = projected_visible[len(source_prefix):]
+                        rendered_body = None
+                        if source_suffix and rest.endswith(source_suffix):
+                            rendered_body = rest[:-len(source_suffix)]
+                        elif source_suffix and rest.endswith(source_suffix.lstrip("\n")):
+                            # First runtime insertion into a Summary that had no
+                            # runtime marker consumes the blank line that keeps the
+                            # next section on its own line. The suffix itself is
+                            # otherwise untouched.
+                            rendered_body = rest[:-len(source_suffix.lstrip("\n"))]
+                        elif not source_suffix:
+                            rendered_body = rest
+                        if rendered_body is not None:
+                            # Rebuild as original prefix + rendered Next action
+                            # body + original trailing separator + original
+                            # suffix. Every byte outside Next action is reused
+                            # from the current Summary, never re-rendered.
+                            if trailing and not rendered_body.endswith(trailing):
+                                rendered_body = rendered_body.rstrip("\n") + trailing
+                            projected_visible = (
+                                source_prefix + rendered_body + source_suffix
+                            )
+                            outside_changed = False
+                if outside_changed:
+                    # The renderer touched bytes outside Next action. Never persist
+                    # that; the next scan retries against a well-formed Summary.
+                    logger.warning(
+                        "runtime image projection skipped: rendering would change "
+                        "content outside Next action repo=%s pr=%s",
+                        repo, pr_number,
                     )
-                return True
+                    return False
+                async with self._evidence_lock:
+                    if expected_lifecycle_state is not None:
+                        fresh_state = await self.proxy.read_hidden_state(repo, pr_number)
+                        if fresh_state != expected_lifecycle_state:
+                            return False
+                    current_pr = await self.proxy.get_pr(repo, pr_number)
+                    if (not isinstance(current_pr, dict)
+                            or current_pr.get("state") != "open"
+                            or current_pr.get("merged") or current_pr.get("draft")
+                            or current_pr.get("head", {}).get("sha") != state.get("head_sha")):
+                        return False
+                    written = await self.proxy.write_hidden_state(
+                        repo, pr_number, projected_visible, state,
+                        expected_comment=(source_comment["id"], source_body),
+                    )
+                    if not isinstance(written, dict):
+                        raise GitHubStateProxyError(
+                            "Lifecycle state write was not confirmed",
+                        )
+                    return True
         new_visible_markdown = await self._render_runtime_checks_for_display(
             new_visible_markdown,
             runtime_checks if isinstance(runtime_checks, list) else [],
@@ -13384,6 +13978,7 @@ class DeployController:
                     state["round_started_at"] = utc_now()
                     state.pop("deployment_logs", None)
                     state.pop("acceptance_request", None)
+                    state.pop("testing_started_at", None)
             if "round_started_at" not in state and old.get("round_started_at") and not head_changed and not round_changed:
                 state["round_started_at"] = old["round_started_at"]
         if comment is None:
@@ -13759,11 +14354,14 @@ class DeployController:
 
         The address depends only on the configured stable origin, the repository
         and the PR number. It never embeds HEAD, round, expiry or a capability:
-        authority is minted by the page from trusted GitHub state. The trusted
-        Summary must already advertise that entry; a legacy ``?cap=`` reference
-        is still accepted for compatibility but is never returned.
+        authority is minted by the page from trusted GitHub state. A stable
+        configured origin is authoritative on its own — the link is never gated
+        on a transient HTTPS probe or on a previously rendered Summary.
         """
         try:
+            base_url = self._upload_public_base_url()
+            if not base_url:
+                return ""
             pr = await self.proxy.get_pr(repo, pr_number)
             state = await self.proxy.read_hidden_state(repo, pr_number)
             base = pr.get("base", {}) if isinstance(pr, dict) else {}
@@ -13797,72 +14395,7 @@ class DeployController:
             )
             if not (command_is_approval or command_is_pending_acceptance):
                 return ""
-
-            try:
-                from .evidence_auth import UPLOAD_PURPOSE, readiness, verify_capability
-            except Exception:
-                return ""
-            evidence_status = readiness(self.config, self.evidence_service)
-            store = getattr(self.evidence_service, "store", None)
-            if (not isinstance(evidence_status, dict)
-                    or evidence_status.get("EVIDENCE_BACKEND_READY") is not True
-                    or evidence_status.get("PUBLIC_HTTPS_INGRESS_READY") is not True
-                    or not callable(getattr(store, "dispatch", None))):
-                return ""
-
-            configured_origin = str(
-                getattr(self.config, "evidence_public_base_url", "") or "",
-            ).rstrip("/")
-            if not is_evidence_ingress_url(configured_origin):
-                return ""
-            page_path = comments_mod._evidence_path(repo, pr_number).replace(
-                "/api/evidence/", "/evidence/", 1,
-            )
-            if not page_path.startswith("/evidence/"):
-                return ""
-            fixed_url = configured_origin + page_path
-
-            comment = await self.proxy.find_trusted_lifecycle_comment(repo, pr_number)
-            body = comment.get("body") if isinstance(comment, dict) else None
-            if not isinstance(body, str):
-                return ""
-            from .github_state_proxy import HIDDEN_STATE_MARKER
-            visible = body.split(HIDDEN_STATE_MARKER, 1)[0]
-            embedded_state = _extract_hidden_state(body)
-            if embedded_state != state:
-                return ""
-            link_match = re.search(
-                r"(?m)^\[deploy-approval-upload\]:[ \t]*<(?P<url>https://[^<>\s]+)>[ \t]*$",
-                visible,
-            )
-            if link_match is None:
-                return ""
-            candidate = comments_mod._trusted_upload_page_url(
-                link_match.group("url"), repo, pr_number,
-            )
-            if not candidate:
-                return ""
-            parsed = urlsplit(candidate)
-            configured_parts = urlsplit(configured_origin)
-            if (parsed.scheme != "https"
-                    or parsed.netloc.casefold() != configured_parts.netloc.casefold()):
-                return ""
-            if parsed.query:
-                # Legacy Summary reference: verify it was minted for this exact
-                # round, then hand out only the parameter-free permanent path.
-                query = parse_qs(parsed.query, strict_parsing=True)
-                values = query.get("cap")
-                if set(query) != {"cap"} or not isinstance(values, list) or len(values) != 1:
-                    return ""
-                claims = verify_capability(
-                    self.config, values[0], repo, pr_number,
-                    purpose=UPLOAD_PURPOSE,
-                )
-                if (claims.get("head") != head_sha
-                        or claims.get("round") != round_id
-                        or claims.get("status") != "testing"):
-                    return ""
-            return fixed_url
+            return comments_mod.fixed_upload_page_url(repo, pr_number, base_url)
         except Exception as exc:
             logger.warning("current testing upload link unavailable %s#%s exception=%s",
                            repo, pr_number, type(exc).__name__)
@@ -14606,8 +15139,9 @@ class DeployController:
                     and (scope_alias is None
                          or full_groups[0].get("alias") == scope_alias)):
                 message_lines.append(
-                    "只有一台机器完整适配全部组件，也可以直接执行 `/approve_deploy`。",
+                    "只有一台机器完整适配全部组件，也可以直接执行：",
                 )
+                message_lines.append("`/approve_deploy`")
             elif len(full_groups) > 1:
                 message_lines.append("有多台机器完整适配，请用上面的命令明确指定一台。")
             elif required_ids:
@@ -14617,10 +15151,14 @@ class DeployController:
                 verified_groups, components, pr=display_pr,
             ))
         if lifecycle_status == "deploy-ready":
-            message_lines.append("`/request_deploy` 是可选的，不是部署审批的前提。")
+            message_lines.extend([
+                "申请部署是可选步骤，不是部署审批的前提；如需申请，由 PR 作者执行：",
+                "`/request_deploy`",
+            ])
         else:
             message_lines.append("部署申请已经提交，不需要重复申请。")
-        message_lines.append("可执行 `/deploy_status` 查询机器状态和进度。")
+        message_lines.append("如需查询机器状态和进度，执行：")
+        message_lines.append("`/deploy_status`")
         message_digest = hashlib.sha256(
             "\n".join(message_lines).encode("utf-8"),
         ).hexdigest()
@@ -14793,6 +15331,7 @@ class DeployController:
                 machine_groups=verified_groups,
                 components=components,
                 approval_machine_scope=self._approval_machine_scope_alias(),
+                direct_approved=not self._deployment_request_was_submitted(state),
             )
         else:
             markdown = await self._deploy_requested_markdown(
@@ -15395,7 +15934,7 @@ class DeployController:
         if not lead_text:
             lead_text = "这条命令当前不能执行。"
         if not next_text:
-            next_text = "请执行 `/deploy_status` 查询当前部署和机器状态。"
+            next_text = "如需查询当前状态，执行：\n`/deploy_status`"
         if lead_text.startswith(DeployController._FAILURE_PREFIX):
             _prefix, separator, reason = lead_text.partition("\n\n原因：")
             if separator:
@@ -16967,6 +17506,32 @@ class DeployController:
             )
         return list(dict.fromkeys(lines))
 
+    def _runtime_drift_owner_lines(
+        self, checks: list[dict] | None, repo: str = "",
+    ) -> list[str]:
+        """Name each drift machine's owner, deduplicated per machine alias."""
+        owners_by_alias: dict[str, list[str]] = {}
+        for check in checks if isinstance(checks, list) else []:
+            if not isinstance(check, dict):
+                continue
+            alias = str(check.get("machine", "") or "")
+            if not alias or alias in owners_by_alias:
+                continue
+            owners: list[str] = []
+            if repo:
+                try:
+                    _, _, owners = self._runtime_display_identity(alias, repo)
+                except Exception:
+                    owners = []
+            owners_by_alias[alias] = self._runtime_transition_owner_labels(owners)
+        lines: list[str] = []
+        for alias, owners in owners_by_alias.items():
+            owner_text = "、".join(owners) if owners else "负责人待配置"
+            lines.append(
+                f"- 机器 `{comments_mod._escape(alias)}` 负责人：{owner_text}"
+            )
+        return lines
+
     @staticmethod
     def _runtime_network_unavailable_bindings(groups: list[dict]) -> set[tuple[str, str]]:
         """Return machine/component pairs that the latest Agent Core read could not reach."""
@@ -17602,12 +18167,6 @@ class DeployController:
             )
             if not status_state_matches:
                 status = ""
-        try:
-            runtime_drift = bool(self._confirmed_runtime_drift(state))
-            identity_unconfirmed = bool(self._runtime_identity_unconfirmed(state))
-        except Exception:
-            runtime_drift = False
-            identity_unconfirmed = False
 
         policy_status = None
         try:
@@ -17616,7 +18175,6 @@ class DeployController:
         except Exception:
             pass
 
-        status_command = "请执行 `/deploy_status` 查询最新部署和机器状态。"
         historical_machine_details: list[str] = []
         if machine_snapshot_historical:
             components = state.get("components", []) if isinstance(state, dict) else []
@@ -17678,9 +18236,13 @@ class DeployController:
                             .replace("当前不能审批", "当时不能审批")
                         )
         if status == "review-required":
-            next_step = "请由 PR 作者执行 `/request_bot_review`，然后等待审核和构建结果。"
+            next_step = "\n".join(comments_mod.stage_next_action_lines(
+                "review-required", repo=repo, pr_number=pr_number,
+            ))
         elif status == "reviewing":
-            next_step = f"审核和镜像构建正在进行，请等待完成，暂时不要部署。{status_command}"
+            next_step = "\n".join(comments_mod.stage_next_action_lines(
+                "reviewing", repo=repo, pr_number=pr_number,
+            ))
         elif status == "deploy-ready":
             if not review_evidence_valid:
                 lines = [
@@ -17712,19 +18274,24 @@ class DeployController:
                     lines.append("当前暂时无法确认机器授权和连接状态，不能执行机器审批。")
                 else:
                     lines.append("当前没有通过检查并可执行审批的兼容机器。")
-                lines.append(
-                    "PR 作者可选择执行 `/request_deploy` 申请部署并通知机器负责人；"
-                    "这是可选步骤，不是审批前置条件。"
-                )
-            lines.append(status_command)
+                lines.extend([
+                    "申请部署是可选步骤，不是审批前置条件；如需申请，由 PR 作者执行：",
+                    "`/request_deploy`",
+                ])
+            lines.extend([
+                "",
+                "如需查询最新进度，执行：",
+                "`/deploy_status`",
+            ])
             next_step = "\n".join(lines)
         elif status == "deploy-requested":
             if not review_evidence_valid:
-                next_step = (
+                next_step = "\n".join([
                     "当前提交的审核和镜像构建结果暂时无法确认；暂不提供部署审批命令。"
-                    "部署申请已经提交，不需要重复申请。"
-                    + status_command
-                )
+                    "部署申请已经提交，不需要重复申请。",
+                    "如需查询最新进度，执行：",
+                    "`/deploy_status`",
+                ])
             elif isinstance(policy_status, dict) and policy_status.get("authorized") is not True:
                 blocker = "当前仓库机器授权不可用，暂时不能审批。"
             elif (isinstance(policy_status, dict)
@@ -17748,126 +18315,99 @@ class DeployController:
             else:
                 blocker = "当前没有通过检查并可执行审批的兼容机器。"
             if review_evidence_valid:
-                next_step = f"部署申请已经提交，{blocker}不要重复申请。{status_command}"
+                next_step = "\n".join([
+                    f"部署申请已经提交，{blocker}不要重复申请。",
+                    "如需查询最新进度，执行：",
+                    "`/deploy_status`",
+                ])
         elif status == "deploying":
-            next_step = f"部署正在进行，请等待完成，不要重复审批。{status_command}"
+            command = state.get("command", {}) if isinstance(state, dict) else {}
+            phase = command.get("phase") if isinstance(command, dict) else ""
+            next_step = "\n".join(comments_mod.stage_next_action_lines(
+                "deploying", repo=repo, pr_number=pr_number,
+                deployments=(
+                    state.get("deployments", []) if isinstance(state, dict) else []
+                ),
+                components=(
+                    state.get("components", []) if isinstance(state, dict) else []
+                ),
+                attempt=command if isinstance(command, dict) else None,
+                machine_groups=machine_groups,
+                outcome_uncertain=phase in {"executing", "uncertain"},
+            ))
         elif status == "testing":
-            if runtime_drift:
-                historical_details = self._runtime_mismatch_detail_lines(
-                    state, historical=True,
-                )
-                next_step = (
-                    "上次检查记录曾发现运行镜像差异，但当前状态尚未重新确认；"
-                    "不能把旧记录当作本次检查结果。\n"
-                    + "\n".join(historical_details)
-                    + f"\n确认前暂不申请验收。{status_command}"
-                )
-            elif identity_unconfirmed:
-                next_step = (
-                    "历史设备身份需要重新确认，暂时不要申请验收。"
-                    f"{status_command}"
-                )
+            blocked_hint = await self._testing_blocked_hint(
+                state, repo, pr_number,
+            )
+            if blocked_hint:
+                next_step = blocked_hint
             else:
-                upload_url = ""
-                command = state.get("command", {}) if isinstance(state, dict) else {}
-                approval_comment_id = (
-                    int(command.get("comment_id", 0) or 0)
-                    if isinstance(command, dict) else 0
+                acceptance_pending = self._acceptance_request_is_pending(state)
+                reviewers_configured, eligible_reviewers = (
+                    self._eligible_acceptance_reviewers(repo, pr)
                 )
-                if (allow_remote_upload_lookup and repo and pr_number > 0
-                        and isinstance(state, dict)
-                        and approval_comment_id > 0):
-                    try:
-                        upload_url = await self._current_testing_upload_url(
-                            repo, pr_number,
-                            head_sha=str(state.get("head_sha", "") or ""),
-                            round_id=round_id_for_state(state),
-                            approval_comment_id=approval_comment_id,
-                        )
-                    except Exception:
-                        upload_url = ""
-                if not upload_url and repo and pr_number > 0:
-                    try:
-                        upload_url = comments_mod._configured_upload_page_url(
-                            repo, pr_number,
-                        )
-                    except Exception:
-                        upload_url = ""
-                upload_guidance = (
-                    f"本轮固定 PR 上传入口：{upload_url}。"
-                    if upload_url else
-                    "本轮固定 PR 上传入口显示在 PR Summary 中。"
+                stage_lines = comments_mod.stage_next_action_lines(
+                    "testing", repo=repo, pr_number=pr_number,
+                    upload_public_base_url=self._upload_public_base_url(),
+                    machine_owners=self._current_round_machine_owners(state, repo),
+                    acceptance_reviewers=eligible_reviewers,
+                    reviewers_configured=reviewers_configured,
+                    acceptance_pending=acceptance_pending,
                 )
-                if self._acceptance_request_is_pending(state):
-                    next_step = (
-                        f"{upload_guidance}视频和图片完全可选，不影响验收。"
-                        "验收申请已经提交，请等待验收结果。"
-                    )
-                else:
-                    next_step = (
-                        f"{upload_guidance}视频和图片完全可选，不影响验收。"
-                        "测试完成后由机器负责人执行 `/request_acceptance`。"
-                    )
+                next_step = "\n".join(self._with_status_lookup(stage_lines))
         elif status == "acceptance-required":
-            if runtime_drift:
-                historical_details = self._runtime_mismatch_detail_lines(
-                    state, historical=True,
-                )
-                next_step = (
-                    "上次检查记录曾发现运行镜像差异，但当前状态尚未重新确认；"
-                    "不能把旧记录当作本次检查结果。\n"
-                    + "\n".join(historical_details)
-                    + f"\n确认前暂不记录验收结果。{status_command}"
-                )
+            blocked_hint = await self._testing_blocked_hint(
+                state, repo, pr_number,
+            )
+            if blocked_hint:
+                next_step = blocked_hint
             else:
-                _configured, reviewers = self._eligible_acceptance_reviewers(repo, pr)
-                if reviewers:
-                    reviewer_text = "当前有权限的验收账号：" + "、".join(reviewers) + "。"
-                    next_step = (
-                        f"{reviewer_text}验收通过（pass）执行 `/record_test result=pass`；"
-                        f"验收未通过（fail）执行 `/record_test result=fail`。{status_command}"
-                    )
-                else:
-                    next_step = (
-                        "当前仓库没有可确认的授权验收账号，请联系仓库维护者配置。"
-                        + status_command
-                    )
+                reviewers_configured, eligible_reviewers = (
+                    self._eligible_acceptance_reviewers(repo, pr)
+                )
+                stage_lines = comments_mod.stage_next_action_lines(
+                    "acceptance-required", repo=repo, pr_number=pr_number,
+                    upload_public_base_url=self._upload_public_base_url(),
+                    acceptance_reviewers=eligible_reviewers,
+                    reviewers_configured=reviewers_configured,
+                )
+                next_step = "\n".join(self._with_status_lookup(stage_lines))
         elif status == "succeeded":
-            if runtime_drift:
-                historical_details = self._runtime_mismatch_detail_lines(
-                    state, historical=True,
-                )
-                next_step = (
-                    "验收已经通过。上次检查记录曾发现运行镜像差异，但当前状态尚未重新确认；"
-                    "不能把旧记录当作本次检查结果。\n"
-                    + "\n".join(historical_details)
-                    + f"\n无需重复验收；{status_command}"
-                )
-            elif identity_unconfirmed:
-                next_step = (
-                    "验收已经通过；历史设备身份需要重新确认，但这不代表镜像不一致。"
-                    f"无需重复执行部署或验收。{status_command}"
-                )
-            else:
-                next_step = "验收已经通过，无需重复部署或验收；可以按照仓库流程合并 PR。"
+            blocked_hint = await self._testing_blocked_hint(
+                state, repo, pr_number,
+            )
+            next_step = "\n".join(comments_mod.stage_next_action_lines(
+                "succeeded", repo=repo, pr_number=pr_number,
+                blocked_hint=blocked_hint,
+                test_only=self._is_test_only_pr(pr),
+            ))
         elif status == "failed":
             test_result = state.get("test_result") if isinstance(state, dict) else None
             command = state.get("command", {}) if isinstance(state, dict) else {}
             phase = command.get("phase") if isinstance(command, dict) else ""
             if phase in {"executing", "uncertain"}:
-                next_step = f"部署结果仍在确认中，请勿重复审批或部署。{status_command}"
+                next_step = "\n".join([
+                    "部署结果仍在确认中，请勿重复审批或部署。",
+                    "如需查询最新结果，执行：",
+                    "`/deploy_status`",
+                ])
             elif test_result == "fail":
-                next_step = (
-                    "本轮验收未通过。请修复问题并提交新 commit；新提交需要重新审核和构建，"
-                    "然后由 PR 作者执行 `/request_bot_review`，之后按新一轮状态操作。"
-                )
+                next_step = "\n".join(comments_mod.stage_next_action_lines(
+                    "failed", repo=repo, pr_number=pr_number,
+                    failed_stage="acceptance",
+                ))
             else:
-                next_step = (
-                    "本轮部署失败，请先根据失败信息修复原因。当前没有确认可执行的恢复审批地址；"
-                    f"请先查询状态：`/deploy_status`。"
-                )
+                retry_commands = sorted(self._authorized_approval_commands(
+                    machine_groups if isinstance(machine_groups, list) else [],
+                ))
+                next_step = "\n".join(comments_mod.stage_next_action_lines(
+                    "failed", repo=repo, pr_number=pr_number,
+                    failed_stage="deployment", retry_commands=retry_commands,
+                ))
         else:
-            next_step = f"当前流程状态暂时无法确认。{status_command}"
+            next_step = "\n".join(comments_mod.stage_next_action_lines(
+                "", repo=repo, pr_number=pr_number,
+            ))
         if result == "rejected":
             return self._format_user_reply(self._failure_lead(reason_text), next_step)
         return f"{operation_text}\n\n{next_step}"
@@ -18370,11 +18910,11 @@ class DeployController:
         """
         status_unavailable = (
             "暂时无法确认最新流程进度，因此不能安全判断下一步。"
-            "请执行 `/deploy_status` 查询当前状态；确认前不要重复提交部署。"
+            "确认前不要重复提交部署。\n如需查询当前状态，执行：\n`/deploy_status`"
         )
         status_sync_conflict = (
             "当前代码进度与可信部署记录暂时不一致，无法安全生成下一步操作。"
-            "请执行 `/deploy_status` 查询当前状态后再操作。"
+            "\n如需查询当前状态，执行：\n`/deploy_status`"
         )
         tick = chr(96)
         cache_validation_keys = (
@@ -18479,19 +19019,27 @@ class DeployController:
                         details.append(line.replace("当前不能审批", "当时不能审批"))
             if not details:
                 details = ["上次机器检查没有确认可审批地址。"]
+            status_lines = [
+                ("审核和镜像构建已经完成；当前无法执行部署审批。"
+                 if review_evidence_confirmed else
+                 "当前提交的审核和镜像构建结果暂时无法确认，暂不提供部署审批命令。")
+                if status == "deploy-ready" else
+                "部署申请已经提交，不需要重复申请。"
+            ]
+            if status == "deploy-ready" and review_evidence_confirmed:
+                status_lines.extend([
+                    "申请部署是可选步骤，不是审批前置条件；如需申请，由 PR 作者执行：",
+                    "`/request_deploy`",
+                ])
             lines = [
                 "上次机器检查结果（历史信息，当前连接状态尚未确认）：",
                 *details,
+                "",
+                *status_lines,
+                "",
+                "如需查询最新机器状态，执行：",
+                "`/deploy_status`",
             ]
-            if status == "deploy-ready":
-                lines.insert(0, "审核和构建已经完成；当前无法执行部署审批。")
-                if review_evidence_confirmed:
-                    lines.append(
-                        "PR 作者可以选择执行 `/request_deploy`；这是可选步骤，不是审批前置条件。"
-                    )
-            else:
-                lines.insert(0, "部署申请已经提交，不需要重复申请。")
-            lines.append("可执行 `/deploy_status` 查询最新机器状态。")
             return "\n".join(lines)
 
         def machine_unavailable_guidance(
@@ -18525,11 +19073,16 @@ class DeployController:
             elif not reason:
                 lines.append("当前没有通过验证并可执行审批的机器。")
             if (status == "deploy-ready" and review_evidence_confirmed):
-                lines.append(
-                    "PR 作者可选择执行 `/request_deploy` 申请部署并通知机器负责人；"
-                    "这是可选步骤，不是审批前置条件。"
-                )
-            lines.append("可执行 `/deploy_status` 查询机器状态和后续进度。")
+                lines.extend([
+                    "",
+                    "申请部署是可选步骤，不是审批前置条件；如需申请，由 PR 作者执行：",
+                    "`/request_deploy`",
+                ])
+            lines.extend([
+                "",
+                "如需查询机器状态和后续进度，执行：",
+                "`/deploy_status`",
+            ])
             return "\n".join(lines)
 
         def parse_status_labels(labels):
@@ -18567,13 +19120,16 @@ class DeployController:
             args = args if isinstance(args, dict) else {}
             if phase in {"executing", "uncertain"}:
                 return (
-                    "部署正在进行或结果仍在确认。请等待完成，不要重复提交审批或部署请求。"
-                    "可执行 `/deploy_status` 查询进度。"
+                    "部署正在进行或结果仍在确认。请等待完成，不要重复提交审批或部署请求。\n"
+                    "如需查询进度，执行：\n"
+                    "`/deploy_status`"
                 )
             if phase == "completed" and args.get("preflight_pending") is True:
                 return (
                     "部署前检查仍在进行，目前尚未发送部署请求。"
-                    "请等待完成，不要重复提交审批；可执行 `/deploy_status` 查询进度。"
+                    "请等待完成，不要重复提交审批。\n"
+                    "如需查询进度，执行：\n"
+                    "`/deploy_status`"
                 )
             return ""
 
@@ -18805,12 +19361,20 @@ class DeployController:
                     "上次检查曾确认运行镜像与批准镜像不同：\n"
                     + "\n".join(historical_details)
                     + "\n当前设备网络暂时不可达，无法读取现在的运行镜像；"
-                    "这次没有重新确认镜像差异。"
-                    "请执行 `/deploy_status` 查询机器状态，网络恢复后会重新检查。"
+                    "这次没有重新确认镜像差异。\n"
+                    "如需查询机器状态，执行：\n"
+                    "`/deploy_status`\n"
+                    "网络恢复后会重新检查。"
                 )
 
             accepted_prefix = "验收已通过，但" if accepted else ""
+            block_note = (
+                "确认镜像一致前不能记录新的验收结果或合并。"
+                if accepted else
+                "确认镜像一致前不能申请验收、记录验收结果或合并。"
+            )
             if drift_checks:
+                owner_lines = self._runtime_drift_owner_lines(drift_checks, repo)
                 detail_lines = self._runtime_mismatch_detail_lines(state, drift_checks)
                 detail_text = "\n".join(detail_lines)
                 if commands:
@@ -18826,16 +19390,27 @@ class DeployController:
                     return (
                         f"{accepted_prefix}最近的检查记录显示运行镜像与批准镜像不一致，需要重新部署。\n"
                         f"{network_note}{detail_text}\n"
-                        "请按当前验证过的机器 IP 直接执行重新审批命令：\n"
+                        + ("\n".join(owner_lines) + "\n" if owner_lines else "")
+                        + "请按当前验证过的机器 IP 直接执行重新审批命令：\n"
                         + "\n".join(f"`{command}`" for command in commands)
-                        + "\n`/request_deploy` 由 PR 作者选择执行，是可选申请步骤。"
-                        + "\n可执行 `/deploy_status` 查询进度。"
+                        + "\n申请部署是可选步骤，不是审批前提；如需申请，由 PR 作者执行：\n"
+                        + "`/request_deploy`\n"
+                        + f"{block_note}\n"
+                        + "如需查询进度，执行：\n"
+                        + "`/deploy_status`"
                     )
                 return (
                     f"{accepted_prefix}最近的检查记录显示运行镜像与批准镜像不一致，需要重新部署，"
                     "但当前没有通过实时验证的重新审批地址。\n"
-                    f"{detail_text}\n请执行 `/deploy_status` 查询机器状态；"
-                    "确认到新的可用地址后再审批。"
+                    f"{detail_text}\n"
+                    + ("\n".join(owner_lines) + "\n" if owner_lines else "")
+                    + "当前没有通过仓库授权、设备身份和 Agent Core 验证的可用地址，"
+                    "暂时不能生成重新审批命令。\n"
+                    "申请部署是可选步骤，不是审批前提；如需申请，由 PR 作者执行：\n"
+                    "`/request_deploy`\n"
+                    + f"{block_note}\n"
+                    + "如需查询机器状态，执行：\n"
+                    "`/deploy_status`"
                 )
 
             if commands:
@@ -18843,11 +19418,14 @@ class DeployController:
                     f"{accepted_prefix}历史部署的设备身份无法确认，需要先按当前授权并验证的地址重新确认。\n"
                     "可执行的重新确认命令：\n"
                     + "\n".join(f"`{command}`" for command in commands)
-                    + "\n可执行 `/deploy_status` 查询进度。"
+                    + "\n如需查询进度，执行：\n"
+                    + "`/deploy_status`"
                 )
             return (
                 f"{accepted_prefix}历史部署的设备身份无法确认，需要重新确认；"
-                "当前没有通过授权和设备验证的可用地址。请执行 `/deploy_status` 查询状态。"
+                "当前没有通过授权和设备验证的可用地址。\n"
+                "如需查询状态，执行：\n"
+                "`/deploy_status`"
             )
 
         try:
@@ -18948,18 +19526,16 @@ class DeployController:
                 return safety_message
 
             if lifecycle_status == "review-required":
-                guidance = (
-                    "请由 PR 作者执行 "
-                    f"{tick}/request_bot_review{tick}，然后等待审核和构建结果。"
-                )
+                guidance = "\n".join(comments_mod.stage_next_action_lines(
+                    "review-required", repo=repo, pr_number=pr_number,
+                ))
                 confirmation = await confirm_machine_guidance()
                 return confirmation or guidance
 
             if lifecycle_status == "reviewing":
-                return (
-                    "审核和镜像构建正在进行，请等待完成；暂时不要部署。"
-                    "可执行 `/deploy_status` 查询进度。"
-                )
+                return "\n".join(comments_mod.stage_next_action_lines(
+                    "reviewing", repo=repo, pr_number=pr_number,
+                ))
 
             if lifecycle_status in {"deploy-ready", "deploy-requested"}:
                 review_evidence = state.get("review_evidence")
@@ -18967,8 +19543,10 @@ class DeployController:
                 if (not isinstance(review_evidence, dict)
                         or not isinstance(components, list) or not components):
                     return status_sync_conflict if status_conflict else (
-                        "当前提交的审核和镜像构建证据暂时无法确认。"
-                        "请执行 `/deploy_status` 查询状态，确认审核和构建后再审批。"
+                        "当前提交的审核和镜像构建证据暂时无法确认。\n"
+                        "如需查询状态，执行：\n"
+                        "`/deploy_status`\n"
+                        "确认审核和构建后再审批。"
                     )
                 review_matches = bool(
                     isinstance(reply_context, dict)
@@ -19004,8 +19582,10 @@ class DeployController:
                         reply_context["review_validation"] = refreshed_review_validation
                 if not review_matches:
                     return status_sync_conflict if status_conflict else (
-                        "当前提交的审核或镜像构建证据还在确认。"
-                        "请执行 `/deploy_status` 查询状态，确认审核和构建后再审批。"
+                        "当前提交的审核或镜像构建证据还在确认。\n"
+                        "如需查询状态，执行：\n"
+                        "`/deploy_status`\n"
+                        "确认审核和构建后再审批。"
                     )
                 review_evidence_confirmed = True
                 if isinstance(reply_context, dict):
@@ -19178,13 +19758,13 @@ class DeployController:
                             groups, remaining, pr=latest_pr,
                         ))
                     if lifecycle_status == "deploy-ready" and review_evidence_confirmed:
-                        lines.append(
-                            "PR 作者可选择执行 `/request_deploy` 申请部署并通知机器负责人；"
-                            "这是可选步骤，不是审批前置条件。"
-                        )
+                        lines.extend([
+                            "申请部署是可选步骤，不是审批前置条件；如需申请，由 PR 作者执行：",
+                            f"{tick}/request_deploy{tick}",
+                        ])
                     if lifecycle_status == "deploy-requested":
                         lines.append("部署申请已经提交，不需要重复申请。")
-                    lines.append("请执行 `/deploy_status` 查询机器状态和后续进度。")
+                    lines.extend(["如需查询机器状态和后续进度，执行：", f"{tick}/deploy_status{tick}"])
                     guidance = "\n".join(lines)
                     return await confirm_guidance_or_keep_deploy_ready(
                         guidance, groups, remaining,
@@ -19219,17 +19799,22 @@ class DeployController:
                     }
                     lines = ["请按目标机器执行对应审批命令：", *command_lines]
                     if len(full_aliases) == 1:
-                        lines.append(
-                            f"只有一台机器完整适配所有组件，也可以直接执行 {tick}/approve_deploy{tick}。"
-                        )
+                        lines.extend([
+                            "只有一台机器完整适配所有组件，也可以直接执行：",
+                            f"{tick}/approve_deploy{tick}",
+                        ])
                     elif len(full_aliases) > 1:
                         lines.append("有多台机器完整适配，请明确选择机器。")
                     elif remaining_ids:
                         lines.append("没有单台机器覆盖全部组件，请分批审批。")
-                    lines.append(
-                        f"{tick}/request_deploy{tick} 由 PR 作者选择执行，是可选步骤，不是部署审批的前提。"
-                    )
-                    lines.append(f"可执行 {tick}/deploy_status{tick} 查询当前进度。")
+                    lines.extend([
+                        "",
+                        "申请部署是可选步骤，不是部署审批的前提；如需申请，由 PR 作者执行：",
+                        f"{tick}/request_deploy{tick}",
+                        "",
+                        "如需查询当前进度，执行：",
+                        f"{tick}/deploy_status{tick}",
+                    ])
                     machine_guidance = "\n".join(lines)
                 else:
                     drift_details = self._runtime_mismatch_detail_lines(state)
@@ -19237,7 +19822,8 @@ class DeployController:
                         ("\n".join(drift_details) + "\n" if drift_details else "")
                         + "以下机器尚未完成审批；请机器负责人按实际 IP 执行对应命令：\n"
                         + "\n".join(command_lines)
-                        + f"\n部署申请已经提交，不要重复申请。可执行 {tick}/deploy_status{tick} 查询进度。"
+                        + "\n部署申请已经提交，不要重复申请。"
+                        + f"\n如需查询当前进度，执行：\n{tick}/deploy_status{tick}"
                     )
 
                 return await confirm_guidance_or_keep_deploy_ready(
@@ -19246,8 +19832,9 @@ class DeployController:
 
             if lifecycle_status == "deploying":
                 return (
-                    "部署正在进行，请等待完成，不要重复提交审批或部署。"
-                    "可执行 `/deploy_status` 查询进度。"
+                    "部署正在进行，请等待完成，不要重复提交审批或部署。\n"
+                    "如需查询进度，执行：\n"
+                    "`/deploy_status`"
                 )
 
             if lifecycle_status == "testing":
@@ -19327,8 +19914,10 @@ class DeployController:
                             "上次检查曾确认运行镜像与批准镜像不同：\n"
                             + "\n".join(historical_details)
                             + "\n当前设备网络暂时不可达，无法读取现在的运行镜像；"
-                            "这次没有重新确认镜像差异。"
-                            "请执行 `/deploy_status` 查询机器状态，网络恢复后会重新检查。"
+                            "这次没有重新确认镜像差异。\n"
+                            "如需查询机器状态，执行：\n"
+                            "`/deploy_status`\n"
+                            "网络恢复后会重新检查。"
                         )
                     mismatch_details = self._runtime_mismatch_detail_lines(
                         state, mismatch_checks,
@@ -19339,25 +19928,35 @@ class DeployController:
                             state, network_unavailable_checks, historical=True,
                         ))
                     detail_text = "\n".join(dict.fromkeys(mismatch_details))
+                    owner_text = "\n".join(
+                        self._runtime_drift_owner_lines(mismatch_checks, repo)
+                    )
                     if drift_commands:
                         guidance = (
                             "最近的检查记录显示运行镜像与本轮批准镜像不一致，需要重新部署。\n"
                             + f"{detail_text}\n"
+                            + (f"{owner_text}\n" if owner_text else "")
                             + ("部分机器当前网络不可达，无法确认其现在的运行镜像。\n"
                                if network_unavailable_checks else "")
                             + "可以直接按当前验证过的机器 IP 执行重新审批命令：\n"
                             + "\n".join(
                                 f"{tick}{command}{tick}" for command in drift_commands
                             )
-                            + f"\n{tick}/request_deploy{tick} 由 PR 作者选择执行，是可选申请步骤。"
-                            + f"\n可执行 {tick}/deploy_status{tick} 查询进度。"
+                            + f"\n申请部署是可选步骤，不是审批前提；如需申请，由 PR 作者执行：\n{tick}/request_deploy{tick}"
+                            + "\n确认镜像一致前不能申请验收、记录验收结果或合并。"
+                            + f"\n如需查询进度，执行：\n{tick}/deploy_status{tick}"
                         )
                     else:
                         guidance = (
                             "最近的检查记录显示运行镜像与本轮批准镜像不一致，但当前没有通过仓库授权、"
                             "设备身份和 Agent Core 验证的可用机器 IP，暂时不能生成重新审批命令。\n"
                             f"{detail_text}\n"
-                            "请执行 `/deploy_status` 查询机器状态；确认到新的可用地址后再审批。"
+                            + (f"{owner_text}\n" if owner_text else "")
+                            + "申请部署是可选步骤，不是审批前提；如需申请，由 PR 作者执行：\n"
+                            f"{tick}/request_deploy{tick}\n"
+                            "确认镜像一致前不能申请验收、记录验收结果或合并。\n"
+                            "如需查询机器状态，执行：\n"
+                            f"{tick}/deploy_status{tick}"
                         )
                     confirmation = await confirm_machine_guidance()
                     return confirmation or guidance
@@ -19365,44 +19964,39 @@ class DeployController:
                 if identity_checks:
                     confirmation = await confirm_machine_guidance()
                     return confirmation or (
-                        "历史设备身份需要重新确认；目前没有确认镜像不一致。"
-                        "请执行 `/deploy_status` 查询最新机器状态，确认前暂不申请验收。"
+                        "历史设备身份需要重新确认；目前没有确认镜像不一致。\n"
+                        "确认前不能申请验收、记录验收结果或合并。\n"
+                        "如需查询最新机器状态，执行：\n"
+                        "`/deploy_status`"
                     )
-                upload_url = ""
-                command = state.get("command", {})
-                approval_comment_id = (
-                    int(command.get("comment_id", 0) or 0)
-                    if isinstance(command, dict) else 0
+                # An unreachable machine or an uncertain deployment result also
+                # blocks acceptance; the unified hint names the reason and keeps
+                # every acceptance/record/merge command off this reply.
+                blocked_hint = await self._testing_blocked_hint(
+                    state, repo, pr_number, allow_live_probe=not cache_only,
                 )
-                if approval_comment_id > 0 and not cache_only:
-                    upload_url = await self._current_testing_upload_url(
-                        repo, pr_number, head_sha=head,
-                        round_id=round_id_for_state(state),
-                        approval_comment_id=approval_comment_id,
-                    )
-                if not upload_url:
-                    try:
-                        upload_url = comments_mod._configured_upload_page_url(
-                            repo, pr_number,
-                        )
-                    except Exception:
-                        upload_url = ""
-                upload_text = (
-                    f"本轮固定 PR 上传入口：{upload_url}。视频和图片完全可选，不影响验收。"
-                    if upload_url else
-                    "视频和图片完全可选，不影响验收；当前公共上传入口尚未配置。"
-                )
-                if self._acceptance_request_is_pending(state):
-                    guidance = (
-                        f"{upload_text}验收申请已经提交，请等待验收结果。"
-                        "可执行 `/deploy_status` 查询进度。"
-                    )
+                if blocked_hint:
                     confirmation = await confirm_machine_guidance()
-                    return confirmation or guidance
-                guidance = (
-                    f"可以开始测试。{upload_text}测试完成后由机器负责人执行 "
-                    f"{tick}/request_acceptance{tick} 申请验收。"
-                    f"可执行 {tick}/deploy_status{tick} 查询进度。"
+                    return confirmation or blocked_hint
+                acceptance_pending = self._acceptance_request_is_pending(state)
+                reviewers_configured, eligible_reviewers = (
+                    self._eligible_acceptance_reviewers(repo, latest_pr)
+                )
+                stage_lines = comments_mod.stage_next_action_lines(
+                    "testing", repo=repo, pr_number=pr_number,
+                    upload_public_base_url=self._upload_public_base_url(),
+                    machine_owners=self._current_round_machine_owners(state, repo),
+                    acceptance_reviewers=eligible_reviewers,
+                    reviewers_configured=reviewers_configured,
+                    acceptance_pending=acceptance_pending,
+                )
+                guidance = "\n".join(
+                    self._with_status_lookup(
+                        stage_lines + (
+                            ["", "验收申请已经提交，请等待验收结果。"]
+                            if acceptance_pending else []
+                        )
+                    )
                 )
                 confirmation = await confirm_machine_guidance()
                 return confirmation or guidance
@@ -19418,33 +20012,30 @@ class DeployController:
                     )
                     return status_sync_conflict
                 runtime_guidance = await confirmed_runtime_exception_guidance(
-                    accepted=False, include_identity=False,
+                    accepted=False, include_identity=True,
                 )
                 if runtime_guidance:
                     confirmation = await confirm_machine_guidance()
                     return confirmation or runtime_guidance
+                blocked_hint = await self._testing_blocked_hint(
+                    state, repo, pr_number, allow_live_probe=not cache_only,
+                )
+                if blocked_hint:
+                    confirmation = await confirm_machine_guidance()
+                    return confirmation or blocked_hint
                 try:
-                    _configured, reviewers = self._eligible_acceptance_reviewers(
+                    reviewers_configured, reviewers = self._eligible_acceptance_reviewers(
                         repo, latest_pr,
                     )
                 except Exception:
-                    reviewers = []
-                if reviewers:
-                    reviewer_text = (
-                        "有权限验收的 GitHub 账号："
-                        + "、".join(reviewers) + "。"
-                    )
-                    guidance = (
-                        f"{reviewer_text}验收通过（pass）执行 "
-                        f"{tick}/record_test result=pass{tick}；验收未通过（fail）执行 "
-                        f"{tick}/record_test result=fail{tick}。"
-                        f"可执行 {tick}/deploy_status{tick} 查询进度。"
-                    )
-                else:
-                    guidance = (
-                        "当前仓库还没有可用的授权验收账号，请联系仓库维护者配置。"
-                        f"可执行 {tick}/deploy_status{tick} 查询进度。"
-                    )
+                    reviewers_configured, reviewers = False, []
+                stage_lines = comments_mod.stage_next_action_lines(
+                    "acceptance-required", repo=repo, pr_number=pr_number,
+                    upload_public_base_url=self._upload_public_base_url(),
+                    acceptance_reviewers=reviewers,
+                    reviewers_configured=reviewers_configured,
+                )
+                guidance = "\n".join(self._with_status_lookup(stage_lines))
                 confirmation = await confirm_machine_guidance()
                 if confirmation:
                     return confirmation
@@ -19467,20 +20058,23 @@ class DeployController:
                     )
                     return status_sync_conflict
                 runtime_guidance = await confirmed_runtime_exception_guidance(
-                    accepted=True, include_identity=False,
+                    accepted=True, include_identity=True,
                 )
                 if runtime_guidance:
                     confirmation = await confirm_machine_guidance()
                     return confirmation or runtime_guidance
-                if self._runtime_identity_unconfirmed(state):
+                blocked_hint = await self._testing_blocked_hint(
+                    state, repo, pr_number, allow_live_probe=not cache_only,
+                )
+                if blocked_hint:
                     confirmation = await confirm_machine_guidance()
-                    return confirmation or (
-                        "验收已经通过；历史设备身份需要重新确认，但这不代表镜像不一致。"
-                        "无需重复执行部署或验收；请执行 `/deploy_status` 查询当前状态。"
-                    )
+                    return confirmation or blocked_hint
                 confirmation = await confirm_machine_guidance()
-                return confirmation or (
-                    "验收已经通过，无需重复执行部署或验收，可以按照仓库流程合并 PR。"
+                return confirmation or "\n".join(
+                    comments_mod.stage_next_action_lines(
+                        "succeeded", repo=repo, pr_number=pr_number,
+                        test_only=self._is_test_only_pr(latest_pr),
+                    )
                 )
 
             if lifecycle_status == "failed":
@@ -19536,11 +20130,14 @@ class DeployController:
                         f"本轮验收未通过：{failure_detail}。" if failure_detail
                         else "本轮验收未通过。"
                     )
-                    guidance = (
-                        f"{reason_text}请按失败信息修复问题并更新 PR；"
-                        "新提交后由 PR 作者执行 `/request_bot_review`，等待新一轮审核和构建，"
-                        "再按新的状态部署和测试。"
-                    )
+                    guidance = "\n".join([
+                        reason_text,
+                        "请按失败信息修复问题并更新 PR；新提交后需要重新审核和构建。",
+                        "提交新 commit 后由 PR 作者执行：",
+                        "`/request_bot_review`",
+                        "如需查询最新进度，执行：",
+                        "`/deploy_status`",
+                    ])
                     confirmation = await confirm_machine_guidance()
                     return confirmation or guidance
 
@@ -19647,19 +20244,17 @@ class DeployController:
                     if status_conflict and not failure_detail:
                         return status_sync_conflict
                     mismatch_details = self._runtime_mismatch_detail_lines(state)
-                    mismatch_text = (
-                        "\n" + "\n".join(mismatch_details)
-                        if mismatch_details else ""
-                    )
-                    machine_guidance = (
-                        f"{reason_text}请先按失败信息修复并确认机器可以正常读取，"
-                        + mismatch_text
-                        + "\n"
-                        "然后由对应机器负责人执行以下重新部署审批命令：\n"
-                        + "\n".join(f"- {tick}{command}{tick}" for command in combined_commands)
-                        + f"\n{tick}/request_deploy{tick} 由 PR 作者选择执行，是可选步骤。"
-                        + f"\n可执行 {tick}/deploy_status{tick} 查询进度。"
-                    )
+                    machine_guidance = "\n".join([
+                        f"{reason_text}请先按失败信息修复并确认机器可以正常读取。",
+                        *mismatch_details,
+                        "然后由对应机器负责人执行以下重新审批命令：",
+                        *[f"`{command}`" for command in combined_commands],
+                        "",
+                        "申请部署是可选步骤，不是审批前置条件；如需申请，由 PR 作者执行：",
+                        "`/request_deploy`",
+                        "如需查询最新进度，执行：",
+                        "`/deploy_status`",
+                    ])
                     confirmation = await confirm_machine_guidance()
                     return confirmation or machine_guidance
                 if status_conflict and not failure_detail:
@@ -19711,10 +20306,12 @@ class DeployController:
                         retry_blockers = (
                             "当前没有通过机器授权、飞书身份和 Agent Core 运行检查的可用机器。"
                         )
-                guidance = (
-                    f"{reason_text}请先按失败信息修复并确认机器可以正常读取，"
-                    + retry_blockers + "\n请执行 `/deploy_status` 查询最新状态。"
-                )
+                guidance = "\n".join([
+                    f"{reason_text}请先按失败信息修复并确认机器可以正常读取。",
+                    retry_blockers,
+                    "如需查询最新状态，执行：",
+                    "`/deploy_status`",
+                ])
                 confirmation = await confirm_machine_guidance()
                 return confirmation or guidance
 
@@ -20121,6 +20718,7 @@ class DeployController:
         if machine:
             args["machine"] = machine
         args["deployment_request_submitted"] = deployment_request_submitted
+        new_state["deployment_request_submitted"] = deployment_request_submitted
         new_state["command"] = {
             "comment_id": comment_id, "kind": command_kind,
             "phase": "completed", "args": args,
@@ -21366,6 +21964,44 @@ class DeployController:
                     and not remaining_bindings and all_ids and all_ids.issubset(deployed_ids)):
                 new_state["status"] = "testing"
                 new_state.pop("acceptance_request", None)
+
+        # P1-4: Recover testing_started_at from visible History before the
+        # final state is written back. Covers both the just-transitioned case
+        # and a legacy state already persisted in testing whose value is
+        # missing or was fabricated from round_started_at. This runs whenever
+        # the state is testing, independent of whether bindings were adopted
+        # during this scan.
+        if new_state.get("status") == "testing":
+            existing_started = new_state.get("testing_started_at")
+            round_started = new_state.get("round_started_at", "")
+            needs_recovery = (
+                not existing_started
+                or (round_started and existing_started == round_started)
+            )
+            if needs_recovery:
+                visible_for_recovery = ""
+                try:
+                    lifecycle_comment = await self.proxy.find_trusted_lifecycle_comment(
+                        repo, pr_number)
+                    if isinstance(lifecycle_comment, dict):
+                        from .github_state_proxy import HIDDEN_STATE_MARKER
+                        body = lifecycle_comment.get("body", "")
+                        if isinstance(body, str):
+                            visible_for_recovery = (
+                                body.split(HIDDEN_STATE_MARKER, 1)[0]
+                                if HIDDEN_STATE_MARKER in body else ""
+                            )
+                except Exception:
+                    pass
+                recovered = self._recover_testing_started_at_from_history(
+                    visible_for_recovery, round_started,
+                    new_state.get("head_sha", ""),
+                    new_state.get("round_id", ""),
+                )
+                # Only a confirmed event may set the field. When nothing
+                # is confirmable leave the value absent; never fabricate.
+                if recovered:
+                    new_state["testing_started_at"] = recovered
         check_candidates = list(selected_results.values()) + [
             item for item in new_checks
             if self._runtime_check_key(item) not in selected_results
@@ -21440,14 +22076,48 @@ class DeployController:
             from .github_state_proxy import HIDDEN_STATE_MARKER
             visible = lifecycle["body"].split(HIDDEN_STATE_MARKER, 1)[0].rstrip()
             lifecycle_transition = state.get("status") != new_state.get("status")
-            if lifecycle_transition and new_state.get("status") == "testing":
+            deployments_complete = self._all_required_components_deployed(
+                new_state, repo)
+            direct_approved = (
+                self._deployment_request_skipped(new_state)
+                and deployments_complete
+                and new_state.get("status") in ("testing", "deploy-ready")
+            )
+            if new_state.get("status") == "testing":
+                # Every scan regenerates the testing guidance from the latest
+                # runtime check results, not only on the first transition.
+                # The blocked hint drives both the Workflow and the Next action,
+                # so a drifted or recovered image is reflected immediately.
+                component_ids = {
+                    component.get("component_id")
+                    for component in new_state.get("components", [])
+                    if isinstance(component, dict) and component.get("component_id")
+                }
+                deployed_ids = _component_id_set(new_state.get("deployments", []))
+                record_complete = (
+                    new_state.get("test_result") in {"pass", "fail"}
+                    and new_state.get("command", {}).get("kind") == "record_test"
+                    and new_state.get("command", {}).get("phase") == "completed"
+                )
                 updated_visible = comments_mod.testing(
                     repo, pr_number, new_state["head_sha"],
                     deployments=self._enrich_deployments_for_render(
                         new_state.get("deployments", []), repo,
                     ),
                     components=new_state.get("components", []),
-                    deployments_complete=True,
+                    deployments_complete=(
+                        bool(component_ids) and component_ids.issubset(deployed_ids)
+                    ),
+                    record_test_complete=record_complete,
+                    upload_public_base_url=self._upload_public_base_url(),
+                    machine_owners=self._current_round_machine_owners(
+                        new_state, repo,
+                    ),
+                    blocked_hint=await self._testing_blocked_hint(
+                        new_state, repo, pr_number,
+                    ),
+                    cos_log_download_url=new_state.get("cos_log_download_url", ""),
+                    direct_approved=direct_approved,
                 )
             else:
                 updated_visible = visible
@@ -21470,10 +22140,21 @@ class DeployController:
                     transitions.setdefault(
                         (check["machine"], check["ip"], previous_status, status_value), [],
                     ).append((check, previous_checked_at))
+            # When this scan recovered a real testing_started_at that differs
+            # from what was persisted, the visible Evidence Projection (which
+            # renders 测试时间) must be rebuilt too. The runtime-only path only
+            # preserves existing visible bytes, so force the full projection in
+            # that case.
+            testing_time_changed = (
+                new_state.get("testing_started_at")
+                != state.get("testing_started_at")
+            )
             written = await self._write_lifecycle_with_history(
                 repo, pr_number, new_state, updated_visible,
                 expected_lifecycle_state=state,
-                runtime_projection_only=not lifecycle_transition,
+                runtime_projection_only=(
+                    not lifecycle_transition and not testing_time_changed
+                ),
                 verified_machine_groups=verified_machine_groups,
             )
             if not written:
@@ -22076,6 +22757,9 @@ class DeployController:
                 state["case_results"] = {}
                 state["test_result"] = ""
                 state["cos"] = {"object_key": "", "sha256": "", "size": 0}
+                # A rebuilt review lifecycle starts a new round; drop the prior
+                # round's deployment-request provenance rather than inheriting.
+                state.pop("deployment_request_submitted", None)
                 state["command"] = {
                     "comment_id": int(state.get("last_processed_comment_id", 0) or 0),
                     "kind": "",
@@ -22121,6 +22805,7 @@ class DeployController:
                         machine_groups=all_machine_groups,
                         components=components,
                         approval_machine_scope=self._approval_machine_scope_alias(),
+                        direct_approved=not self._deployment_request_was_submitted(state),
                     )
                 if state_was_none:
                     event = {
@@ -22231,11 +22916,12 @@ class DeployController:
 
 
         markdown = self._set_lifecycle_summary_status(
-            comments_mod.uncertain_comment(repo, pr_number, state.get("head_sha", "")),
+            comments_mod.uncertain_comment(
+                repo, pr_number, state.get("head_sha", ""),
+                direct_approved=self._deployment_request_skipped(state),
+            ),
             "deploying",
         )
-        if not self._deployment_request_was_submitted(state):
-            markdown = self._mark_request_step_not_submitted(markdown)
         markdown += (
             "\n\n部署结果还在确认中，确认之前不会重复提交部署。"
         )
@@ -22262,7 +22948,10 @@ class DeployController:
                     round_id=round_id_for_state(state), comment_id=comment_id,
                     topic="deployment-recovery-waiting",
                     expected_command_kind="approve_deploy",
-                    message="部署结果还在确认中，确认之前不会重复提交部署。",
+                    message=(
+                        "部署结果还在确认中，确认之前不会重复提交部署。\n\n"
+                        "如需查询最新进度，执行：\n`/deploy_status`"
+                    ),
                 )
             except Exception as exc:
                 logger.warning("uncertain notice %s#%s exception=%s",
@@ -22555,6 +23244,8 @@ class DeployController:
         all_ids = {c["component_id"] for c in refreshed_state.get("components", [])}
         if all_ids and all_ids == _component_id_set(refreshed_state.get("deployments", [])):
             refreshed_state["status"] = "testing"
+            if "testing_started_at" not in refreshed_state:
+                refreshed_state["testing_started_at"] = utc_now()
             refreshed_state.pop("acceptance_request", None)
         elif not unresolved:
             refreshed_state["status"] = self._approval_retry_status(refreshed_state)
@@ -22608,8 +23299,10 @@ class DeployController:
             "未确认的组件及目标镜像：",
             *lines,
             "请检查 Agent Core 和机器运行状态。",
-            "不要重复执行 `/approve_deploy`。",
+            "不要重复提交审批。",
             "控制器会继续只读核对，确认后自动更新状态。",
+            "如需查询最新进度，执行：",
+            "`/deploy_status`",
         ])
         return await self._post_bound_notice(
             repo, pr_number,
@@ -22702,6 +23395,15 @@ class DeployController:
                 deployments=self._enrich_deployments_for_render(refreshed.get("deployments", []), repo),
                 components=refreshed.get("components", []),
                 deployments_complete=deployments_complete,
+                upload_public_base_url=self._upload_public_base_url(),
+                machine_owners=self._current_round_machine_owners(
+                    refreshed, repo,
+                ),
+                blocked_hint=await self._testing_blocked_hint(
+                    refreshed, repo, pr_number,
+                ),
+                cos_log_download_url=refreshed.get("cos_log_download_url", ""),
+                direct_approved=not self._deployment_request_was_submitted(refreshed),
             )
         else:
             unresolved = refreshed.get("command", {}).get("args", {}).get(
@@ -22787,16 +23489,14 @@ class DeployController:
             if (refreshed.get("status") == "testing"
                     and state.get("status") != "testing"):
                 approval_comment_id = int(command.get("comment_id", 0) or 0)
-                upload_url = await self._current_testing_upload_url(
-                    repo, pr_number, head_sha=refreshed["head_sha"],
-                    round_id=round_id_for_state(refreshed),
-                    approval_comment_id=approval_comment_id,
-                )
-                upload_message = (
-                    f"可选上传测试视频或图片，方便验收人了解实际效果：[打开固定上传页面](<{upload_url}>)。"
-                    if upload_url else
-                    "测试视频或图片上传完全可选；公共上传入口暂时不可用时不影响测试和验收，"
-                    "恢复后 PR Summary 会出现同一个固定链接。"
+                next_action_lines = comments_mod.stage_next_action_lines(
+                    "testing",
+                    repo=repo, pr_number=pr_number,
+                    upload_public_base_url=self._upload_public_base_url(),
+                    machine_owners=self._current_round_machine_owners(refreshed, repo),
+                    blocked_hint=await self._testing_blocked_hint(
+                        refreshed, repo, pr_number,
+                    ),
                 )
                 await self._post_bound_notice(
                     repo, pr_number, head_sha=refreshed["head_sha"],
@@ -22806,9 +23506,13 @@ class DeployController:
                     expected_command_kind="approve_deploy",
                     result="accepted",
                     message=(
-                        "上一次部署已经确认完成，现在可以开始测试。\n\n"
-                        f"{upload_message}\n\n"
-                        "测试完成后，请发送 `/request_acceptance` 提交验收。"
+                        "上一次部署已经确认完成。\n\n"
+                        + "\n".join([
+                            *next_action_lines,
+                            "",
+                            "如需查询最新进度，执行：",
+                            "`/deploy_status`",
+                        ])
                     ),
                 )
             elif recovered_ids and refreshed.get("status") in {"deploy-requested", "deploy-ready"}:
@@ -22836,11 +23540,15 @@ class DeployController:
                     message="\n".join([
                         "部署已经部分完成，剩余组件需要其他机器审批。",
                         *(
-                            lines if lines else
+                            ["请按下面的命令继续审批：", *lines]
+                            if lines else
                             self._machine_blocking_summary(
                                 remaining_groups, remaining_components, pr=pr_data,
                             )
                         ),
+                        "",
+                        "如需查询最新进度，执行：",
+                        "`/deploy_status`",
                     ]),
                 )
 
@@ -22965,11 +23673,12 @@ class DeployController:
             }
             state["last_processed_comment_id"] = max(old_cursor, comment_id)
             markdown = self._set_lifecycle_summary_status(
-                comments_mod.uncertain_comment(repo, pr_number, current_head),
+                comments_mod.uncertain_comment(
+                    repo, pr_number, current_head,
+                    direct_approved=self._deployment_request_skipped(state),
+                ),
                 "deploying",
             )
-            if not self._deployment_request_was_submitted(state):
-                markdown = self._mark_request_step_not_submitted(markdown)
             if machine_alias:
                 markdown += "\n\n" + "\n".join([
                     "目前无法确认机器上的运行状态。",
@@ -23171,6 +23880,13 @@ class DeployController:
                 deployments_complete=(bool(required_component_ids)
                                       and required_component_ids.issubset(
                                           _component_id_set(state.get("deployments", [])))),
+                upload_public_base_url=self._upload_public_base_url(),
+                machine_owners=self._current_round_machine_owners(state, repo),
+                blocked_hint=await self._testing_blocked_hint(
+                    state, repo, pr_number,
+                ),
+                cos_log_download_url=state.get("cos_log_download_url", ""),
+                direct_approved=not self._deployment_request_was_submitted(state),
             )
         event = {
             "event": "Restart recovery: evidence refreshed",

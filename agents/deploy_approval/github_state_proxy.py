@@ -263,6 +263,11 @@ def _validate_hidden_state(data: dict) -> dict:
         "acceptance_request",
         "runtime_checks",
         "runtime_redeploy",
+        "testing_started_at",
+        # Durable per-round fact: was ``/request_deploy`` submitted before the
+        # approvals for this round? Kept outside ``command`` so a later
+        # ``record_test`` cannot erase the audit trail.
+        "deployment_request_submitted",
     }
     extra_keys = set(data.keys()) - allowed_keys
     if extra_keys:
@@ -286,6 +291,19 @@ def _validate_hidden_state(data: dict) -> dict:
                 raise ValueError("timestamp requires timezone")
         except ValueError as exc:
             raise MalformedHiddenStateError("invalid round_started_at") from exc
+    if "testing_started_at" in data:
+        from datetime import datetime
+        tsa = data["testing_started_at"]
+        try:
+            if not isinstance(tsa, str) or datetime.fromisoformat(tsa.replace("Z", "+00:00")).utcoffset() is None:
+                raise ValueError("timestamp requires timezone")
+        except ValueError as exc:
+            raise MalformedHiddenStateError("invalid testing_started_at") from exc
+    if "deployment_request_submitted" in data:
+        if type(data["deployment_request_submitted"]) is not bool:
+            raise MalformedHiddenStateError(
+                "deployment_request_submitted must be a bool"
+            )
     if "deployment_logs" in data:
         logs = data["deployment_logs"]
         if not isinstance(logs, dict) or len(logs) > 32:
@@ -1175,7 +1193,7 @@ def _build_history_block(events: list[dict]) -> str:
         ip = evt.get("ip", "")
         if machine or ip:
             if machine and ip:
-                lines.append(f"**Machine:** `{machine}` \u00b7 **IP:** `{ip}`")
+                lines.append(f"**Machine:** `{machine}` \u00b7 **历史记录地址:** `{ip}`")
             elif machine:
                 lines.append(f"**Machine:** `{machine}`")
             else:
