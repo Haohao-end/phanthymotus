@@ -187,6 +187,11 @@ class Config:
         default_factory=lambda: list(DEFAULT_GITHUB_REPOS)
     )
     active_repos: list[str] = field(default_factory=list)
+    # Production PR exclusion list: owner/repo#number entries that this
+    # production instance deliberately delegates to a local acceptance run.
+    # Comma-separated via environment variable; parsed at load time.
+    excluded_prs: list[str] = field(default_factory=list)
+
     # Official policy-source authorization is derived from the complete
     # Installation repository snapshot, independently of the PR watchlist.
     policy_active_repos: list[str] = field(default_factory=list)
@@ -517,6 +522,13 @@ def load_config() -> Config:
     cos = secrets.get("cos", {})
     evidence = secrets.get("evidence", {})
     review_trust = secrets.get("review_comment_trust", {})
+    # Production PR exclusion list: DEPLOY_APPROVAL_EXCLUDED_PRS=owner/repo#1,owner/repo#2
+    # Only an entirely-empty value means "no exclusion config"; all other raw
+    # content is forwarded for strict split+parse validation so that empty
+    # fragments, trailing/inner commas, illegal paths and duplicates are
+    # rejected instead of silently swallowed.
+    excluded_raw = os.getenv("DEPLOY_APPROVAL_EXCLUDED_PRS", "")
+    excluded_prs = excluded_raw.split(",") if excluded_raw.strip() else []
     cfg = Config(
         config_dir=config_dir,
         deploy_approval_mode=mode,
@@ -524,6 +536,7 @@ def load_config() -> Config:
         dev_machine=dev_machine,
         dev_actor=dev_actor,
         dev_evidence_url=dev_evidence_url,
+        excluded_prs=excluded_prs,
         github_api_url="https://api.github.com",
         github_webhook_secret=os.getenv("GITHUB_WEBHOOK_SECRET", ""),
         webhook_enabled=_env_bool("WEBHOOK_ENABLED", False),
@@ -605,6 +618,41 @@ def validate_config(cfg: Config) -> None:
             raise ValueError("DEPLOY_APPROVAL_DEV_ACTOR must be a user login")
     elif any(value.strip() for value in dev_values):
         raise ValueError("development scope variables require DEPLOY_APPROVAL_MODE=dev")
+
+    # Validate production PR exclusion list
+    _excluded_seen: set[str] = set()
+    for entry in cfg.excluded_prs:
+        if not isinstance(entry, str):
+            raise ValueError(
+                f"DEPLOY_APPROVAL_EXCLUDED_PRS contains non-string entry {entry!r}"
+            )
+        stripped = entry.strip()
+        if not stripped:
+            raise ValueError(
+                "DEPLOY_APPROVAL_EXCLUDED_PRS contains empty entry"
+            )
+        # Parse owner/repository#number
+        _EXCLUDED_PR_RE = re.compile(r"^([^/#\s]+/[^#\s]+)#([1-9][0-9]*)$")
+        match = _EXCLUDED_PR_RE.fullmatch(stripped)
+        if match is None:
+            raise ValueError(
+                f"DEPLOY_APPROVAL_EXCLUDED_PRS contains invalid entry {stripped!r} "
+                "(expected owner/repository#number)"
+            )
+        repo_candidate = match.group(1)
+        # Reuse validate_repository_names for strict repo path validation
+        try:
+            validated = validate_repository_names([repo_candidate], label="excluded_prs entry")
+        except ValueError as exc:
+            raise ValueError(
+                f"DEPLOY_APPROVAL_EXCLUDED_PRS entry {stripped!r}: {exc}"
+            ) from exc
+        canonical = f"{validated[0]}#{match.group(2)}"
+        if canonical in _excluded_seen:
+            raise ValueError(
+                f"DEPLOY_APPROVAL_EXCLUDED_PRS contains duplicate entry {stripped!r}"
+            )
+        _excluded_seen.add(canonical)
 
     for name, lower, upper in (("evidence_max_file_bytes", 1, 512 * 1024 * 1024),
                                ("evidence_max_video_bytes", 1, 512 * 1024 * 1024),

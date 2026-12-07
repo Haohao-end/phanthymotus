@@ -168,6 +168,42 @@ class FeishuMachineSource:
     def generation(self) -> int:
         return self._state.generation
 
+    def authorization_status(self) -> dict[str, Any]:
+        """Report the persisted user grant without refreshing or logging secrets.
+
+        Read-only: this never calls the OAuth endpoint and never mutates the
+        saved grant, so it is safe for a readiness probe.
+        """
+        try:
+            state = self._read_oauth_state()
+        except FeishuReauthorizationRequired as exc:
+            return {"state": "reauthorization_required", "reason": str(exc)}
+        except Exception:
+            return {
+                "state": "unavailable",
+                "reason": "Feishu OAuth state could not be read safely",
+            }
+        refresh_state = str(state.get("refresh_state", "ready"))
+        try:
+            now = datetime.now(timezone.utc)
+            refresh_expires_at = self._timestamp(state["refresh_expires_at"])
+            access_expires_at = self._timestamp(state["access_expires_at"])
+        except (TypeError, ValueError, OverflowError):
+            return {
+                "state": "invalid",
+                "reason": "Feishu OAuth expiry metadata is invalid",
+            }
+        if refresh_state == "reauthorization_required" or refresh_expires_at <= now:
+            return {
+                "state": "reauthorization_required",
+                "reason": "Feishu user grant must be renewed",
+            }
+        return {
+            "state": refresh_state,
+            "access_token_valid": access_expires_at > now,
+            "refresh_token_valid": True,
+        }
+
     async def aclose(self) -> None:
         if self._owns_http:
             await self._http.aclose()

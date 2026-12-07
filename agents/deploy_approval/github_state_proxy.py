@@ -39,7 +39,7 @@ from datetime import datetime
 from urllib.parse import parse_qs, urlsplit
 from typing import Any
 
-from .config import Config
+from .config import Config, validate_repository_names
 from .image_ref import validate_image_ref
 from .github_client import GitHubClient, GitHubError, GitHubRefConflict
 from .comments import beijing_now_str
@@ -164,6 +164,121 @@ def _is_valid_image_ref(value: Any) -> bool:
         return True
     except ValueError:
         return False
+
+
+# ── Repository/PR scope contract ──
+# Local dev mode handles exactly one designated PR (DEPLOY_APPROVAL_DEV_PR).
+# Each production instance may also declare PRs that another environment is
+# accepting locally, so both processes never compete for the same lifecycle
+# state. Both declarations use the same ``owner/repository#number`` grammar.
+# Config loading supplies ``Config.excluded_prs``; this module only consumes
+# it, and the same rule is reused by the Controller, the Watcher, and every
+# GitHub read/write boundary below.
+_PR_SCOPE_RE = re.compile(r"^([^/#\s]+/[^#\s]+)#([1-9][0-9]*)$")
+
+
+def parse_pr_scope(value: Any) -> tuple[str, int] | None:
+    """Parse one ``owner/repository#number`` scope declaration."""
+    if not isinstance(value, str):
+        return None
+    match = _PR_SCOPE_RE.fullmatch(value.strip())
+    if match is None:
+        return None
+    return match.group(1).casefold(), int(match.group(2))
+
+
+def development_pr_scope(config: Any) -> tuple[str, int] | None:
+    """Return the one PR local dev mode may handle; None outside dev mode.
+
+    A malformed dev declaration yields an impossible scope so every PR is
+    rejected instead of reverting to unrestricted production behaviour.
+    """
+    if getattr(config, "deploy_approval_mode", "production") != "dev":
+        return None
+    scope = parse_pr_scope(getattr(config, "dev_pr", ""))
+    return scope if scope is not None else ("", -1)
+
+
+def excluded_pr_scopes(config: Any) -> frozenset[tuple[str, int]]:
+    """PRs this production instance leaves to a local acceptance run.
+
+    Returns an empty frozenset only when no exclusions are configured
+    (field absent or an empty list). Any other non-list input, including the
+    empty string, is a configuration error and must not degrade into an
+    unrestricted production interpretation.
+    """
+    if getattr(config, "deploy_approval_mode", "production") == "dev":
+        return frozenset()
+    raw = getattr(config, "excluded_prs", None)
+    if raw is None:
+        return frozenset()
+    if not isinstance(raw, (list, tuple, set, frozenset)):
+        raise ValueError(
+            f"excluded_prs must be a list of owner/repository#number entries, "
+            f"got {type(raw).__name__!r}"
+        )
+    if not raw:
+        return frozenset()
+    scopes: set[tuple[str, int]] = set()
+    _seen: set[str] = set()
+    for value in raw:
+        parsed = parse_pr_scope(value)
+        if parsed is None:
+            raise ValueError(
+                f"excluded_prs contains unparseable entry {value!r}; "
+                "expected owner/repository#number"
+            )
+        repo, pr_num = parsed
+        # Strict repository name validation — reject paths like owner/repo/extra
+        try:
+            validated = validate_repository_names([repo], label="excluded_prs entry")
+        except ValueError as exc:
+            raise ValueError(
+                f"excluded_prs entry {value!r}: {exc}"
+            ) from exc
+        canonical = f"{validated[0]}#{pr_num}"
+        if canonical in _seen:
+            raise ValueError(
+                f"excluded_prs contains duplicate entry {value!r}"
+            )
+        _seen.add(canonical)
+        scopes.add((validated[0], pr_num))
+    return frozenset(scopes)
+
+
+def pr_scope_allows(config: Any, repo: Any, pr_number: Any) -> bool:
+    """Single source of truth for which repository/PR this process may touch."""
+    if (not isinstance(repo, str) or not repo
+            or type(pr_number) is not int or pr_number <= 0):
+        return False
+    key = (repo.casefold(), pr_number)
+    dev_scope = development_pr_scope(config)
+    if dev_scope is not None:
+        return key == dev_scope
+    return key not in excluded_pr_scopes(config)
+
+
+def pr_scope_is_constrained(config: Any) -> bool:
+    if getattr(config, "deploy_approval_mode", "production") == "dev":
+        return True
+    return bool(excluded_pr_scopes(config))
+
+
+def issue_comment_scope(comment: Any) -> tuple[str, int] | None:
+    """Return ``(repo, pr_number)`` from a GitHub comment's ``issue_url``."""
+    issue_url = comment.get("issue_url") if isinstance(comment, dict) else None
+    if not isinstance(issue_url, str) or not issue_url:
+        return None
+    try:
+        parts = urlsplit(issue_url).path.strip("/").split("/")
+        if len(parts) != 5 or parts[0] != "repos" or parts[3] != "issues":
+            return None
+        number = int(parts[4])
+    except (TypeError, ValueError):
+        return None
+    if number <= 0:
+        return None
+    return f"{parts[1]}/{parts[2]}".casefold(), number
 
 
 
@@ -1371,20 +1486,69 @@ class GitHubStateProxy:
 
     # ── GitHub API passthrough ──
 
+    def _scope_constrained(self) -> bool:
+        return pr_scope_is_constrained(self.config)
+
+    def _scope_allows(self, repo: str, pr_number: int) -> bool:
+        return pr_scope_allows(self.config, repo, pr_number)
+
+    def _require_scope(self, repo: str, pr_number: int) -> None:
+        """Reject a repository/PR outside this process's declared scope.
+
+        Only PR-bearing endpoints are guarded. Repository-level reads that do
+        not identify a PR are unrelated to PR scope and stay unchanged. When no
+        scope is declared (ordinary production) every valid PR is allowed, so
+        behaviour is identical to the previous passthrough.
+        """
+        if self._scope_constrained() and not self._scope_allows(repo, pr_number):
+            raise GitHubStateProxyError(
+                "PR is outside the configured repository/PR scope"
+            )
+
+    async def _require_comment_scope(self, repo: str, comment_id: int) -> None:
+        """Confirm a comment belongs to an in-scope PR before touching it."""
+        comment = await self._github.get_comment(repo, comment_id)
+        scope = issue_comment_scope(comment)
+        if scope is None or not pr_scope_allows(self.config, scope[0], scope[1]):
+            raise GitHubStateProxyError(
+                "Comment is outside the configured repository/PR scope"
+            )
+
     async def get_pr(self, repo: str, pr_number: int) -> dict:
+        self._require_scope(repo, pr_number)
         return await self._github.get_pr(repo, pr_number)
 
     async def get_open_prs(self, repo: str) -> list[dict]:
-        return await self._github.list_open_prs(repo)
+        prs = await self._github.list_open_prs(repo)
+        if not self._scope_constrained() or not isinstance(prs, list):
+            return prs
+        # The listing is repository-wide; keep only PRs this process owns so an
+        # excluded or non-designated PR is never selected for processing.
+        return [
+            pr for pr in prs
+            if isinstance(pr, dict) and self._scope_allows(
+                repo, pr.get("number") if type(pr.get("number")) is int else -1,
+            )
+        ]
 
     async def get_issue_comments(self, repo: str, pr_number: int) -> list[dict]:
+        self._require_scope(repo, pr_number)
         return await self._github.get_issue_comments(repo, pr_number)
 
     async def get_comment(self, repo: str, comment_id: int) -> dict:
-        return await self._github.get_comment(repo, comment_id)
+        comment = await self._github.get_comment(repo, comment_id)
+        if not self._scope_constrained():
+            return comment
+        scope = issue_comment_scope(comment)
+        if scope is not None and not self._scope_allows(scope[0], scope[1]):
+            raise GitHubStateProxyError(
+                "Comment is outside the configured repository/PR scope"
+            )
+        return comment
 
     async def post_issue_comment(self, repo: str, pr_number: int,
                                  body: str) -> dict | None:
+        self._require_scope(repo, pr_number)
         if not isinstance(body, str):
             return None
         visible_text = re.sub(r"<!--[\s\S]*?-->", "", body).strip()
@@ -1394,9 +1558,12 @@ class GitHubStateProxy:
 
     async def update_comment(self, repo: str, comment_id: int,
                              body: str) -> dict:
+        if self._scope_constrained():
+            await self._require_comment_scope(repo, comment_id)
         return await self._github.update_comment(repo, comment_id, body)
 
     async def get_issue_labels(self, repo: str, issue_number: int) -> list[str]:
+        self._require_scope(repo, issue_number)
         return await self._github.get_issue_labels(repo, issue_number)
 
     async def add_issue_label(
@@ -1405,6 +1572,7 @@ class GitHubStateProxy:
         issue_number: int,
         label: str,
     ) -> None:
+        self._require_scope(repo, issue_number)
         await self._github.add_issue_label(
             repo, issue_number, label,
         )
@@ -1415,6 +1583,7 @@ class GitHubStateProxy:
         issue_number: int,
         label: str,
     ) -> None:
+        self._require_scope(repo, issue_number)
         await self._github.remove_issue_label(
             repo, issue_number, label,
         )
@@ -1425,6 +1594,12 @@ class GitHubStateProxy:
         comment = await self._github.get_comment(repo, comment_id)
         if not comment:
             return ("", "")
+        if self._scope_constrained():
+            scope = issue_comment_scope(comment)
+            if scope is None or not self._scope_allows(scope[0], scope[1]):
+                # Fail closed exactly like an unreadable comment: the caller
+                # never executes a command from an out-of-scope PR.
+                return ("", "")
         user = comment.get("user", {})
         uid = user.get("id")
         login = user.get("login")
@@ -1581,6 +1756,7 @@ class GitHubStateProxy:
             raise TrustedIdentityRequiredError(
                 "github_app_id is required before writing lifecycle state"
             )
+        self._require_scope(repo, pr_number)
         # Validate state before writing
         _validate_hidden_state(state)
 
@@ -1610,6 +1786,11 @@ class GitHubStateProxy:
         if (not self.config.auth_valid or repo not in self.config.github_repos
                 or repo not in self.config.active_repos or not self._github_app_id):
             raise GitHubStateProxyError("Evidence repository is not authorized")
+
+    def _evidence_pr_guard(self, repo: str, pr_number: int) -> None:
+        """Evidence belongs to a PR, so it follows the same scope contract."""
+        self._evidence_repo_guard(repo)
+        self._require_scope(repo, pr_number)
 
     @staticmethod
     def _evidence_envelope(comment: dict) -> dict | None:
@@ -1669,7 +1850,7 @@ class GitHubStateProxy:
         self, repo: str, pr_number: int, limit: int = 10,
     ) -> int:
         """Keep legacy evidence comments read-only while preserving the call contract."""
-        self._evidence_repo_guard(repo)
+        self._evidence_pr_guard(repo, pr_number)
         if type(limit) is not int or limit < 0:
             raise ValueError("limit must be a non-negative int")
         return 0
@@ -1681,7 +1862,7 @@ class GitHubStateProxy:
         """Retire old manual-link replies only when Summary has a valid COS URL."""
         if not isinstance(validated_summary_urls, set) or not validated_summary_urls:
             return 0
-        self._evidence_repo_guard(repo)
+        self._evidence_pr_guard(repo, pr_number)
         if type(limit) is not int or limit < 0:
             raise ValueError("limit must be a non-negative int")
         if limit == 0:
@@ -1916,7 +2097,7 @@ class GitHubStateProxy:
     async def _read_public_git_note_records(
         self, repo: str, pr_number: int, ref: str, *, allow_missing: bool,
     ) -> list[dict]:
-        self._evidence_repo_guard(repo)
+        self._evidence_pr_guard(repo, pr_number)
         if (type(pr_number) is not int or pr_number <= 0
                 or ref != self._evidence_note_ref(pr_number)):
             raise GitHubStateProxyError("Git Notes evidence ref identity is invalid")
@@ -2057,7 +2238,7 @@ class GitHubStateProxy:
         immutable business content fail closed. Legacy comment records keep
         their ``comment_id`` so existing callers remain unchanged.
         """
-        self._evidence_repo_guard(repo)
+        self._evidence_pr_guard(repo, pr_number)
         if type(pr_number) is not int or pr_number <= 0:
             raise GitHubStateProxyError("Evidence PR identity is invalid")
         result: list[dict] = []
@@ -2353,6 +2534,7 @@ class GitHubStateProxy:
                 or not isinstance(data, dict) or data.get("repo") != repo
                 or type(data.get("pr_number")) is not int or data.get("pr_number") != pr_number):
             raise GitHubStateProxyError("Evidence record identity is invalid")
+        self._require_scope(repo, pr_number)
         head_sha, round_id = data.get("head_sha"), data.get("round_id")
         if (not isinstance(head_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", head_sha)
                 or not isinstance(round_id, str)
@@ -2458,6 +2640,7 @@ class GitHubStateProxy:
             raise TrustedIdentityRequiredError(
                 "github_app_id is required before persisting cursor"
             )
+        self._require_scope(repo, pr_number)
         try:
             comment = await self.find_trusted_lifecycle_comment(repo, pr_number)
             if comment is None:
@@ -2573,6 +2756,7 @@ class GitHubStateProxy:
         if desired_fold not in allowed_folds:
             logger.warning("unknown status label for %s: %s", hidden_status, desired_label)
             return
+        self._require_scope(repo, issue_number)
         key = (repo, issue_number)
         now = time.monotonic()
         cached = self._status_label_projection.get(key)

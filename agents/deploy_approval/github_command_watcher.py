@@ -33,7 +33,10 @@ from .config import Config, DEFAULT_GITHUB_REPOS, resolve_authorized_repos
 from .github_client import (
     GitHubClient, GitHubError, GitHubRateLimitError, GitHubTransientError,
 )
-from .github_state_proxy import HIDDEN_STATE_MARKER, GitHubStateProxy, GitHubStateProxyError
+from .github_state_proxy import (
+    HIDDEN_STATE_MARKER, GitHubStateProxy, GitHubStateProxyError,
+    development_pr_scope, excluded_pr_scopes, pr_scope_allows,
+)
 from .review_comment_parser import (
     BUILD_HEADING, CODE_REVIEW_HEADING, PR_REVIEW_MARKER,
 )
@@ -515,17 +518,24 @@ class GitHubCommandWatcher:
     def _development_target(self) -> tuple[str, int] | None:
         if getattr(self.config, "deploy_approval_mode", "production") != "dev":
             return None
-        value = getattr(self.config, "dev_pr", "")
-        match = re.fullmatch(r"([^/#]+/[^#]+)#([1-9][0-9]*)", value) if isinstance(value, str) else None
-        if match is None:
-            return ("", -1)
-        return match.group(1).casefold(), int(match.group(2))
+        scope = development_pr_scope(self.config)
+        return scope if scope is not None else ("", -1)
 
     def _development_pr_allowed(self, repo: str, pr_number: int) -> bool:
-        target = self._development_target()
-        return target is None or (
-            target[0] == repo.casefold() and target[1] == pr_number
-        )
+        """One scope contract for both local dev and production exclusions.
+
+        Dev mode handles exactly the designated PR. Production may exclude a
+        PR that another environment is accepting locally, and every other PR
+        stays eligible. This never relies on CAS or comment dedupe.
+        """
+        if getattr(self.config, "deploy_approval_mode", "production") == "dev":
+            target = development_pr_scope(self.config)
+            if target is None:
+                return False
+            return (target[0] == repo.casefold() and target[1] == pr_number)
+        if not excluded_pr_scopes(self.config):
+            return True
+        return pr_scope_allows(self.config, repo, pr_number)
 
     def _development_actor_allowed(self, comment: dict) -> bool:
         if getattr(self.config, "deploy_approval_mode", "production") != "dev":
@@ -1104,6 +1114,13 @@ class GitHubCommandWatcher:
             if (self.config.auth_valid is not True
                     or repo not in self.config.active_repos
                     or repo not in self.config.github_repos):
+                self._clear_evidence_sync_retry(item)
+                self._evidence_sync_work.pop(item, None)
+                continue
+            if not self._development_pr_allowed(repo, pr_number):
+                # A persisted hint must not survive a scope change: evidence
+                # reconcile writes records and the Summary, so an out-of-scope
+                # PR is dropped before any GitHub read.
                 self._clear_evidence_sync_retry(item)
                 self._evidence_sync_work.pop(item, None)
                 continue
@@ -1928,7 +1945,8 @@ class GitHubCommandWatcher:
                 except (TypeError, ValueError):
                     continue
                 if (number > 0 and pr.get("state", "open") == "open"
-                        and not pr.get("merged")):
+                        and not pr.get("merged")
+                        and self._development_pr_allowed(repo, number)):
                     valid_prs.append((number, pr))
             candidates = self._machine_projection_refresh_candidates(valid_prs)
             self._schedule_machine_projection_refreshes(repo, version, candidates)
@@ -2455,7 +2473,8 @@ class GitHubCommandWatcher:
                 except (TypeError, ValueError):
                     continue
                 if (number > 0 and pr.get("state", "open") == "open"
-                        and not pr.get("merged")):
+                        and not pr.get("merged")
+                        and self._development_pr_allowed(repo, number)):
                     valid_prs.append((number, pr))
             self._observe_machine_projection_change(repo, valid_prs)
             logger.info(
@@ -3102,6 +3121,52 @@ class GitHubCommandWatcher:
             for comment in comments
         )
 
+    async def _durable_rejected_approval_outcome(self, repo, pr_number, comment_id):
+        """Recover a persisted pre-POST approval refusal without dispatching it again."""
+        try:
+            pr = await self.proxy.get_pr(repo, pr_number)
+            state = await self.proxy.read_hidden_state(repo, pr_number)
+        except Exception:
+            return None
+        head = (
+            (pr.get("head") or {}).get("sha", "")
+            if isinstance(pr, dict) else ""
+        )
+        if (not isinstance(head, str)
+                or re.fullmatch(r"[0-9a-f]{40}", head) is None
+                or not isinstance(state, dict)
+                or state.get("head_sha") != head
+                or state.get("status") not in {"deploy-ready", "deploy-requested"}
+                or not isinstance(state.get("round_id"), str)
+                or re.fullmatch(re.escape(head) + r"-[0-9]+", state["round_id"]) is None):
+            return None
+        command = state.get("command")
+        if (not isinstance(command, dict)
+                or command.get("comment_id") != comment_id
+                or command.get("kind") != "approve_deploy"
+                or command.get("phase") != "completed"):
+            return None
+        attempts = state.get("approve_attempts")
+        if not isinstance(attempts, list):
+            return None
+        attempt = next((item for item in reversed(attempts)
+                        if isinstance(item, dict)
+                        and item.get("comment_id") == comment_id), None)
+        if not isinstance(attempt, dict):
+            return None
+        if attempt.get("health") != []:
+            return None
+        outcome = attempt.get("outcome")
+        if outcome == "approval_revoked":
+            topic = "approve-deploy-approval-revoked"
+            message = "审批命令已被删除或修改；这次没有发送部署请求。"
+        elif outcome in {"preflight_unavailable", "blocked_occupied"}:
+            topic = "deployment-preflight-failed"
+            message = "部署前检查未通过；这次没有发送部署请求。"
+        else:
+            return None
+        return {"result": "rejected", "topic": topic, "message": message}
+
     async def _consume_final_command_reply(self, repo, pr_number, comment_id):
         result = await self._read_final_command_result(repo, pr_number, comment_id)
         if result is None:
@@ -3114,25 +3179,84 @@ class GitHubCommandWatcher:
         )
         return consumed
 
-    async def _recover_final_command_reply_delivery(self, repo, pr_number, comment_id):
+    async def _recover_final_command_reply_delivery(
+        self, repo, pr_number, comment_id, *, known_outcome=None,
+    ):
         """Recover only a source-bound final notice; never re-dispatch its command."""
+        record = self._recent_command_records.get((repo, pr_number, comment_id))
+        if (isinstance(known_outcome, dict)
+                and known_outcome.get("result") in {"accepted", "rejected", "uncertain"}
+                and isinstance(record, dict)):
+            record["reply_outcome"] = dict(known_outcome)
+        elif isinstance(record, dict):
+            cached_outcome = record.get("reply_outcome")
+            if (isinstance(cached_outcome, dict)
+                    and cached_outcome.get("result") in {
+                        "accepted", "rejected", "uncertain",
+                    }):
+                known_outcome = dict(cached_outcome)
         result = await self._read_final_command_result(repo, pr_number, comment_id)
         if result is not None:
+            if (isinstance(known_outcome, dict)
+                    and known_outcome.get("result") == "rejected"
+                    and result != "rejected"):
+                logger.warning(
+                    "watcher final reply conflicts with known rejection repo=%s pr=%s comment_id=%s",
+                    repo, pr_number, comment_id,
+                )
+                return None
             return result
         if await self._source_has_final_reply_marker(repo, pr_number, comment_id):
             return None
+        if not isinstance(known_outcome, dict):
+            known_outcome = await self._durable_rejected_approval_outcome(
+                repo, pr_number, comment_id,
+            )
         post_reply = getattr(self.controller, "_post_command_reply", None)
         if not callable(post_reply):
             return None
-        message = (
-            "这条命令的处理结果暂时无法确认。系统不会重复执行这条命令；"
-            "请以 PR Summary 当前显示的状态为准。"
-        )
+        if (isinstance(known_outcome, dict)
+                and known_outcome.get("result") in {"accepted", "rejected", "uncertain"}):
+            result = known_outcome["result"]
+            topic = known_outcome.get("topic", "command-result-uncertain")
+            message = known_outcome.get("message", "")
+            if not isinstance(message, str):
+                message = ""
+            if not isinstance(topic, str) or not topic:
+                topic = "command-result-uncertain"
+            error = result == "rejected"
+            if result == "uncertain":
+                # Recompute deployment evidence in the service against the
+                # current HEAD/round/comment before choosing any stronger text.
+                message = (
+                    "这条命令的处理结果暂时无法确认，当前无法确认部署请求是否发送；"
+                    "请勿重复审批。请以 PR Summary 当前显示的状态为准。"
+                )
+            elif result == "rejected":
+                if not message.strip():
+                    message = "这条审批命令被拒绝；请以 PR Summary 当前显示的状态为准。"
+                visible_reader = getattr(self.controller, "_visible_command_lines", None)
+                try:
+                    visible_commands = visible_reader(message) if callable(visible_reader) else []
+                except Exception:
+                    visible_commands = []
+                if not visible_commands:
+                    message = (
+                        message.rstrip()
+                        + "\n\n如需查询当前状态，执行：\n`/deploy_status`"
+                    )
+        else:
+            result = "uncertain"
+            topic = "command-result-uncertain"
+            error = False
+            message = (
+                "这条命令的处理结果暂时无法确认。系统不会重复执行这条命令；"
+                "请以 PR Summary 当前显示的状态为准。"
+            )
         try:
             delivered = await post_reply(
                 repo, pr_number, comment_id, message,
-                topic="command-result-uncertain",
-                error=False, result="uncertain",
+                topic=topic, error=error, result=result,
             )
         except Exception as exc:
             logger.warning(
@@ -4876,6 +5000,10 @@ class GitHubCommandWatcher:
     ) -> str:
         """Run the controller's unified machine projection refresh in the writer."""
         item = (repo, pr_number)
+        if not self._development_pr_allowed(repo, pr_number):
+            # A registered task can outlive a scope change. Machine projection
+            # reads runtime images and rewrites the Summary, so drop it here.
+            return "stale"
         if not self._machine_projection_task_is_current(item, task_record):
             return "incomplete"
         queued_version = task_record.get("projection_version")
@@ -5761,6 +5889,15 @@ class GitHubCommandWatcher:
                     self._priority_pr_sources.pop(item, None)
                     self._clear_priority_baseline_retry(item)
                 continue
+            if not self._development_pr_allowed(queued_repo, pr_number):
+                # A queued hint can outlive a scope change (or arrive from a
+                # webhook); drop it before any GitHub read or write.
+                self._forget_review_pr(item)
+                self._priority_pr_set.discard(item)
+                self._priority_pr_enqueued_at.pop(item, None)
+                self._priority_pr_sources.pop(item, None)
+                self._clear_priority_baseline_retry(item)
+                continue
             source_attempted = (priority_attempted.setdefault(queued_repo, [])
                                 if source == "webhook"
                                 else recent_attempted.setdefault(queued_repo, []))
@@ -6235,7 +6372,8 @@ class GitHubCommandWatcher:
                     except (TypeError, ValueError):
                         continue
                     if (number > 0 and pr.get("state", "open") == "open"
-                            and not pr.get("merged")):
+                            and not pr.get("merged")
+                            and self._development_pr_allowed(repo, number)):
                         valid_prs.append((number, pr))
                 valid_prs.sort(key=lambda item: item[0])
                 open_numbers = [number for number, _ in valid_prs]
@@ -8319,12 +8457,25 @@ class GitHubCommandWatcher:
                     # This boolean is only delivery telemetry. It is not a
                     # source-bound final result and cannot advance the cursor.
                     take_reply_delivery(repo, pr_number, comment_id)
+                take_reply_outcome = getattr(
+                    self.controller, "take_command_reply_outcome", None,
+                )
+                known_outcome = (
+                    take_reply_outcome(repo, pr_number, comment_id)
+                    if callable(take_reply_outcome)
+                    and not asyncio.iscoroutinefunction(take_reply_outcome)
+                    else None
+                )
                 result = await self._read_final_command_result(
                     repo, pr_number, comment_id,
                 )
-                if result is None:
+                if (result is None or (
+                        isinstance(known_outcome, dict)
+                        and known_outcome.get("result") == "rejected"
+                        and result != "rejected")):
                     result = await self._recover_final_command_reply_delivery(
                         repo, pr_number, comment_id,
+                        known_outcome=known_outcome,
                     )
                 if result is not None:
                     await self._consume_final_command_reply(
@@ -8350,17 +8501,40 @@ class GitHubCommandWatcher:
                 if (callable(take_reply_delivery)
                         and not asyncio.iscoroutinefunction(take_reply_delivery)):
                     take_reply_delivery(repo, pr_number, comment_id)
+                take_reply_outcome = getattr(
+                    self.controller, "take_command_reply_outcome", None,
+                )
+                known_outcome = (
+                    take_reply_outcome(repo, pr_number, comment_id)
+                    if callable(take_reply_outcome)
+                    and not asyncio.iscoroutinefunction(take_reply_outcome)
+                    else None
+                )
                 result = await self._read_final_command_result(
                     repo, pr_number, comment_id,
                 )
-                if result is None:
-                    await self._post_command_error_notice(
-                        repo, pr_number, comment_id, cmd,
-                        f"command-error-{_command_kind(cmd)}",
-                    )
+                if (result is None or (
+                        isinstance(known_outcome, dict)
+                        and known_outcome.get("result") == "rejected"
+                        and result != "rejected")):
+                    if (isinstance(known_outcome, dict)
+                            and known_outcome.get("result") == "rejected"):
+                        await self._recover_final_command_reply_delivery(
+                            repo, pr_number, comment_id,
+                            known_outcome=known_outcome,
+                        )
+                    else:
+                        await self._post_command_error_notice(
+                            repo, pr_number, comment_id, cmd,
+                            f"command-error-{_command_kind(cmd)}",
+                        )
                     result = await self._read_final_command_result(
                         repo, pr_number, comment_id,
                     )
+                    if (isinstance(known_outcome, dict)
+                            and known_outcome.get("result") == "rejected"
+                            and result != "rejected"):
+                        result = None
                 if result is not None:
                     await self._consume_final_command_reply(
                         repo, pr_number, comment_id,
@@ -8382,17 +8556,40 @@ class GitHubCommandWatcher:
                     if (callable(take_reply_delivery)
                             and not asyncio.iscoroutinefunction(take_reply_delivery)):
                         take_reply_delivery(repo, pr_number, comment_id)
+                    take_reply_outcome = getattr(
+                        self.controller, "take_command_reply_outcome", None,
+                    )
+                    known_outcome = (
+                        take_reply_outcome(repo, pr_number, comment_id)
+                        if callable(take_reply_outcome)
+                        and not asyncio.iscoroutinefunction(take_reply_outcome)
+                        else None
+                    )
                     result = await self._read_final_command_result(
                         repo, pr_number, comment_id,
                     )
-                    if result is None:
-                        await self._post_command_error_notice(
-                            repo, pr_number, comment_id, cmd,
-                            f"command-error-{_command_kind(cmd)}",
-                        )
+                    if (result is None or (
+                            isinstance(known_outcome, dict)
+                            and known_outcome.get("result") == "rejected"
+                            and result != "rejected")):
+                        if (isinstance(known_outcome, dict)
+                                and known_outcome.get("result") == "rejected"):
+                            await self._recover_final_command_reply_delivery(
+                                repo, pr_number, comment_id,
+                                known_outcome=known_outcome,
+                            )
+                        else:
+                            await self._post_command_error_notice(
+                                repo, pr_number, comment_id, cmd,
+                                f"command-error-{_command_kind(cmd)}",
+                            )
                         result = await self._read_final_command_result(
                             repo, pr_number, comment_id,
                         )
+                        if (isinstance(known_outcome, dict)
+                                and known_outcome.get("result") == "rejected"
+                                and result != "rejected"):
+                            result = None
                     if result is not None:
                         await self._consume_final_command_reply(
                             repo, pr_number, comment_id,
@@ -8404,8 +8601,18 @@ class GitHubCommandWatcher:
                             retryable=True,
                         )
                     return
+                take_reply_outcome = getattr(
+                    self.controller, "take_command_reply_outcome", None,
+                )
+                known_outcome = (
+                    take_reply_outcome(repo, pr_number, comment_id)
+                    if callable(take_reply_outcome)
+                    and not asyncio.iscoroutinefunction(take_reply_outcome)
+                    else None
+                )
                 result = await self._recover_final_command_reply_delivery(
                     repo, pr_number, comment_id,
+                    known_outcome=known_outcome,
                 )
                 if result is not None:
                     await self._consume_final_command_reply(

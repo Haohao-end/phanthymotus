@@ -24,6 +24,7 @@ services:
       POLL_INTERVAL_SECONDS: "${POLL_INTERVAL_SECONDS:-30}"
       WEBHOOK_ENABLED: "${WEBHOOK_ENABLED:-false}"
       GITHUB_WEBHOOK_SECRET: "${GITHUB_WEBHOOK_SECRET:-}"
+      DEPLOY_APPROVAL_EXCLUDED_PRS: "${DEPLOY_APPROVAL_EXCLUDED_PRS:-}"
     volumes:
       # Persistent machine policy — fixed host path, read-only inside container
       - type: bind

@@ -958,8 +958,234 @@ def create_app(config: Config | None = None):
             active = bool(config.auth_valid and config.active_repos)
             record("github_installation", active,
                    "active installation repositories resolved" if active else "installation authorization is not ready")
-            record("single_writer", watcher._task is not None and not watcher._task.done(),
-                   "serial Watcher running" if watcher._task is not None and not watcher._task.done() else "Watcher is not running")
+            running = watcher._task is not None and not watcher._task.done()
+            record("single_writer", running,
+                   "serial Watcher running" if running else "Watcher is not running")
+            # Business readiness must cover the two official default repos
+            # (DEFAULT_GITHUB_REPOS), not the transient active set: a
+            # repository that is active but temporarily unverified must not
+            # erase the other official repository's verification, and full
+            # readiness is meaningless unless both defaults are exercised.
+            policy_statuses = []
+            for repo in DEFAULT_GITHUB_REPOS:
+                status = policy.repo_policy_status(repo)
+                if isinstance(status, dict) and status.get("status") == "unsupported_repository":
+                    logger.warning(
+                        "repository_policy_status returned unsupported_repository "
+                        "for repo=%s", repo
+                    )
+                policy_statuses.append((repo, status))
+            # Machine authorization is required business readiness. The two
+            # official repositories are independent, so at least one valid
+            # machine policy is enough to serve deployments; per-repository
+            # failures are reported instead of failing the whole service.
+            machines_ok = {
+                repo: (
+                    isinstance(status, dict)
+                    and status.get("authorized") is True
+                    and status.get("machines_yaml_status") == "valid"
+                )
+                for repo, status in policy_statuses
+            }
+            # Per-repository readiness: independent, non-blocking diagnostic
+            for repo, ok in machines_ok.items():
+                record(
+                    f"repository_policy:{repo}", ok,
+                    "machine policy verified" if ok
+                    else "machine policy unavailable",
+                    blocking=False,
+                )
+            policy_ok = bool(machines_ok) and any(machines_ok.values())
+            policy_full = bool(machines_ok) and all(machines_ok.values())
+            if policy_ok and all(machines_ok.values()):
+                policy_reason = (
+                    "every active repository has verified machine policy"
+                )
+            elif policy_ok:
+                policy_reason = "; ".join(
+                    f"{repo}: machine policy is unavailable"
+                    for repo, ok in machines_ok.items() if not ok
+                )
+            elif policy_statuses:
+                policy_reason = "; ".join(
+                    f"{repo}: "
+                    + (
+                        str(status.get("blocking_reason") or status.get("status"))
+                        if isinstance(status, dict) else "policy unavailable"
+                    )
+                    for repo, status in policy_statuses
+                )
+            else:
+                policy_reason = "installation authorization is not ready"
+            record("repository_policy", policy_ok, policy_reason)
+            if policy_full:
+                policy_full_reason = "every active repository has verified machine policy (full readiness)"
+            elif policy_ok:
+                policy_full_reason = f"partial readiness: {policy_reason}; not all active repositories verified"
+            else:
+                policy_full_reason = f"not ready: {policy_reason}"
+            record("repository_policy_full", policy_full, policy_full_reason)
+            reviewers_ok = bool(policy_statuses) and all(
+                isinstance(status, dict)
+                and status.get("test_reviewers_yaml_status") == "valid"
+                for _repo, status in policy_statuses
+            )
+            record(
+                "repository_reviewers", reviewers_ok,
+                "every active repository has a verified acceptance allowlist"
+                if reviewers_ok else
+                "an active repository has no verified acceptance allowlist; "
+                "record_test acceptance is unavailable there",
+                blocking=False,
+            )
+            # Per-repository reviewers status — diagnostic, not blocking.
+            for repo, status in policy_statuses:
+                reviewers_repo_ok = (
+                    isinstance(status, dict)
+                    and status.get("test_reviewers_yaml_status") == "valid"
+                )
+                record(
+                    f"repository_reviewers:{repo}", reviewers_repo_ok,
+                    "acceptance allowlist verified" if reviewers_repo_ok
+                    else "acceptance allowlist unavailable",
+                    blocking=False,
+                )
+            # Full business readiness requires the complete four configs
+            # (machines.yaml + test_reviewers.yaml) for BOTH official
+            # repositories from DEFAULT_GITHUB_REPOS, not the transient
+            # active set. Missing either official repository or either of its
+            # two configs must not report full readiness.
+            missing_official = tuple(
+                repo for repo, status in policy_statuses
+                if isinstance(status, dict) and status.get("status") == "unsupported_repository"
+            )
+            repo_configs_ok = {}
+            for repo, status in policy_statuses:
+                repo_configs_ok[repo] = (
+                    isinstance(status, dict)
+                    and status.get("authorized") is True
+                    and status.get("machines_yaml_status") == "valid"
+                    and status.get("test_reviewers_yaml_status") == "valid"
+                )
+            if (not missing_official
+                    and policy_full and reviewers_ok):
+                readiness_full_reason = (
+                    "both official repositories have verified machine policy "
+                    "and acceptance allowlist (full business readiness)"
+                )
+                readiness_full_ok = True
+            elif missing_official:
+                readiness_full_reason = (
+                    f"not ready: missing official repository "
+                    f"{', '.join(missing_official)} from DEFAULT_GITHUB_REPOS; "
+                    f"{policy_reason}"
+                )
+                readiness_full_ok = False
+            elif any(repo_configs_ok.values()):
+                partial = "; ".join(
+                    f"{repo}: machines={machines_ok.get(repo, False)}, "
+                    f"reviewers={repo_configs_ok.get(repo, False)}"
+                    for repo, _status in policy_statuses
+                    if repo_configs_ok.get(repo) is not True
+                )
+                readiness_full_reason = (
+                    f"partial business readiness: {policy_reason}; "
+                    f"reviewers check: {reviewers_ok if reviewers_ok else 'missing allowlist'}; "
+                    f"{partial}"
+                )
+                readiness_full_ok = False
+            else:
+                readiness_full_reason = f"not ready: {policy_reason}"
+                readiness_full_ok = False
+            record("repository_readiness_full", readiness_full_ok,
+                   readiness_full_reason)
+            feishu_state = feishu_source.state
+            record(
+                "feishu",
+                not feishu_state.stale and bool(feishu_state.last_success),
+                "fresh OAuth-backed device snapshot" if not feishu_state.stale
+                else feishu_source.last_error,
+            )
+            oauth_status = feishu_source.authorization_status()
+            oauth_state = oauth_status.get("state", "")
+            oauth_ok = (oauth_state == "ready"
+                        and oauth_status.get("refresh_token_valid") is True)
+            oauth_reason_parts = []
+            if oauth_state == "reauthorization_required":
+                oauth_reason_parts.append("user grant must be renewed")
+            elif oauth_state == "temporary_failure":
+                oauth_reason_parts.append("OAuth refresh temporarily unavailable")
+            elif oauth_state == "in_flight":
+                oauth_reason_parts.append("OAuth refresh in progress")
+            elif oauth_state not in ("ready", ""):
+                reason_raw = oauth_status.get("reason")
+                if reason_raw:
+                    oauth_reason_parts.append(str(reason_raw))
+                else:
+                    oauth_reason_parts.append(f"OAuth state={oauth_state!r}")
+            oauth_access_valid = oauth_status.get("access_token_valid", False)
+            oauth_refresh_valid = oauth_status.get("refresh_token_valid", False)
+            oauth_detail = []
+            if oauth_access_valid:
+                oauth_detail.append("access token valid")
+            else:
+                oauth_detail.append("access token expired")
+            if oauth_refresh_valid:
+                oauth_detail.append("refresh token可续期")
+            else:
+                oauth_detail.append("refresh token不可续期")
+            if not oauth_ok and not oauth_reason_parts:
+                oauth_reason_parts.append(
+                    "ready with a valid refresh token is the only usable state"
+                )
+            record(
+                "feishu_oauth", oauth_ok,
+                "; ".join(oauth_reason_parts) if oauth_reason_parts
+                else f"OAuth usable ({'; '.join(oauth_detail)})",
+                blocking=False,
+            )
+            # Agent Core reachability is verified per endpoint when a deployment
+            # command runs; a readiness probe must stay read-only and must not
+            # authenticate to or POST at any machine. Report only whether the
+            # current policy projection can produce a confirmed endpoint.
+            confirmed_endpoints = 0
+            for repo in list(DEFAULT_GITHUB_REPOS):
+                try:
+                    machines = policy.get_machines(repo=repo)
+                except Exception:
+                    continue
+                for machine in machines:
+                    if (machine.feishu_identity_confirmed is True
+                            and not machine.feishu_stale
+                            and machine.node_hosts):
+                        confirmed_endpoints += 1
+            record(
+                "agent_core", confirmed_endpoints > 0,
+                f"{confirmed_endpoints} candidate endpoint(s) from verified "
+                "machine policy; this is not a live connection test — "
+                "reachability is verified per deployment command"
+                if confirmed_endpoints else
+                "no machine currently has a confirmed Feishu endpoint; "
+                "reachability is verified per deployment command",
+                blocking=False,
+            )
+            cos_ok = bool(config.deploy_evidence_enabled and all((
+                config.cos_region, config.cos_bucket,
+                config.cos_secret_id, config.cos_secret_key,
+            )))
+            record(
+                "cos_configuration", cos_ok,
+                "COS credentials and evidence bucket configured; "
+                "existence is not an upload success test" if cos_ok
+                else "attachment evidence is unavailable; review/command processing remains available",
+                blocking=False,
+            )
+            record(
+                "attachment_ingress", evidence_service is not None,
+                "availability is checked when an attachment acceptance operation begins"
+                if evidence_service is not None else "attachment evidence is disabled by configuration",
+                blocking=False,
+            )
             ready = all(
                 item["ok"] for item in checks.values() if item["blocking"]
             )
@@ -992,6 +1218,44 @@ def create_app(config: Config | None = None):
             "feishu",
             not feishu_state.stale and bool(feishu_state.last_success),
             "fresh OAuth-backed device snapshot" if not feishu_state.stale else feishu_source.last_error,
+        )
+        oauth_status = feishu_source.authorization_status()
+        oauth_state = oauth_status.get("state", "")
+        oauth_ok = (oauth_state == "ready"
+                    and oauth_status.get("refresh_token_valid") is True)
+        oauth_reason_parts = []
+        if oauth_state == "reauthorization_required":
+            oauth_reason_parts.append("user grant must be renewed")
+        elif oauth_state == "temporary_failure":
+            oauth_reason_parts.append("OAuth refresh temporarily unavailable")
+        elif oauth_state == "in_flight":
+            oauth_reason_parts.append("OAuth refresh in progress")
+        elif oauth_state not in ("ready", ""):
+            reason_raw = oauth_status.get("reason")
+            if reason_raw:
+                oauth_reason_parts.append(str(reason_raw))
+            else:
+                oauth_reason_parts.append(f"OAuth state={oauth_state!r}")
+        oauth_access_valid = oauth_status.get("access_token_valid", False)
+        oauth_refresh_valid = oauth_status.get("refresh_token_valid", False)
+        oauth_detail = []
+        if oauth_access_valid:
+            oauth_detail.append("access token valid")
+        else:
+            oauth_detail.append("access token expired")
+        if oauth_refresh_valid:
+            oauth_detail.append("refresh token可续期")
+        else:
+            oauth_detail.append("refresh token不可续期")
+        if not oauth_ok and not oauth_reason_parts:
+            oauth_reason_parts.append(
+                "ready with a valid refresh token is the only usable state"
+            )
+        record(
+            "feishu_oauth", oauth_ok,
+            "; ".join(oauth_reason_parts) if oauth_reason_parts
+            else f"OAuth usable ({'; '.join(oauth_detail)})",
+            blocking=False,
         )
         policy_status = policy.repo_policy_status(repo)
         policy_ok = (

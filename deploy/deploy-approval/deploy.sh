@@ -224,39 +224,103 @@ for alias, machine in machines.items():
     for owner in owners:
         if not isinstance(owner, str) or not owner.strip():
             raise SystemExit(f"machine {alias!r} has an invalid owner entry")
+    # The legacy global machines.yaml is a compat-only fallback for
+    # Agent Core legacy-TLS connections when repository_machine is None.
+    # It is NOT the actual authorization source — repo-scoped
+    # policy-candidates/{core,driver}/machines.yaml are.  That means
+    # feishu_number is NOT required here; enforce it only on the
+    # repository-specific files (checked separately by require_repo_policy).
     node_host = machine.get("node_host")
-    if not isinstance(node_host, str) or not node_host.strip():
-        raise SystemExit(f"machine {alias!r} must define a non-empty node_host")
-    # ── Reject unreplaced placeholder values ──────────────────────────
-    # Common placeholder patterns that indicate the YAML was copied from
-    # an example but never filled in with real values.
-    placeholder_re = re.compile(r'<[^>]+>', re.IGNORECASE)
-    for field_name in ("node_id", "node_host"):
-        val = machine.get(field_name, "")
-        if isinstance(val, str) and placeholder_re.search(val):
-            raise SystemExit(
-                f"machine {alias!r} field '{field_name}' contains an "
-                f"unreplaced placeholder: {val!r}"
-            )
-    for platform in machine.get("platforms", []):
-        if isinstance(platform, str) and placeholder_re.search(platform):
-            raise SystemExit(
-                f"machine {alias!r} has an unreplaced platform placeholder: "
-                f"{platform!r}"
-            )
-    for variant in machine.get("variants", []):
-        if isinstance(variant, str) and placeholder_re.search(variant):
-            raise SystemExit(
-                f"machine {alias!r} has an unreplaced variant placeholder: "
-                f"{variant!r}"
-            )
-    for target in machine.get("targets", []):
-        if isinstance(target, str) and placeholder_re.search(target):
-            raise SystemExit(
-                f"machine {alias!r} has an unreplaced target placeholder: "
-                f"{target!r}"
-            )
-print("MACHINE_POLICY_OK")
+    if node_host is not None and str(node_host).strip() != "":
+        if not isinstance(node_host, str):
+            raise SystemExit(f"machine {alias!r} node_host must be a string")
+print("LEGACY_MACHINE_POLICY_OK")
+PY
+}
+
+require_repo_policy() {
+    # Validate the actual authorization source: repo-scoped
+    # policy-candidates/{core,driver}/machines.yaml and
+    # test_reviewers.yaml.  These files MUST have feishu_number.
+    # Compose mounts /var/lib/deploy-approval/policy-candidates at
+    # /run/deploy-approval/policy-candidates — use the same host path
+    # so preflight matches the container's real view.
+    local candidates_dir="/var/lib/deploy-approval/policy-candidates"
+    [ -d "$candidates_dir" ] && [ ! -L "$candidates_dir" ] || die "policy-candidates directory must exist: $candidates_dir"
+    [ -r "$candidates_dir" ] || die "policy-candidates directory not readable: $candidates_dir"
+
+    python3 - "$candidates_dir" <<'PY'
+import sys, yaml, re, os, stat
+from pathlib import Path
+
+candidates_dir = Path(sys.argv[1])
+OFFICIAL_REPOS = ("phanthymotus", "phanthymotus-driver")
+REPO_DIRS = {"core": "4paradigm/phanthymotus", "driver": "4paradigm/phanthymotus-driver"}
+POLICY_FILES = ("machines.yaml", "test_reviewers.yaml")
+
+errors = []
+for directory, repo_label in REPO_DIRS.items():
+    repo_dir = candidates_dir / directory
+    if not repo_dir.is_dir():
+        errors.append(f"{repo_label}: policy-candidates/{directory}/ missing")
+        continue
+    for filename in POLICY_FILES:
+        fpath = repo_dir / filename
+        if not fpath.is_file() or fpath.is_symlink():
+            errors.append(f"{repo_label}/{filename}: missing or symlink")
+            continue
+        try:
+            raw = fpath.read_bytes()
+            # Security: file must be owner-readable, not group/world-writable
+            st = fpath.stat()
+            if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+                errors.append(f"{repo_label}/{filename}: group/world-writable permissions")
+                continue
+            data = yaml.safe_load(raw)
+        except yaml.YAMLError as exc:
+            errors.append(f"{repo_label}/{filename}: invalid YAML ({exc})")
+            continue
+        if not isinstance(data, dict) or data.get("version") != 1:
+            errors.append(f"{repo_label}/{filename}: must be version 1 mapping")
+            continue
+        if filename == "machines.yaml":
+            machines = data.get("machines")
+            if not isinstance(machines, dict) or not machines:
+                errors.append(f"{repo_label}/{filename}: machines must be a non-empty mapping")
+                continue
+            seen_feishu = set()
+            for alias, machine in machines.items():
+                if not isinstance(alias, str) or not alias.strip():
+                    errors.append(f"{repo_label}/{filename}: invalid alias")
+                    continue
+                if not isinstance(machine, dict):
+                    errors.append(f"{repo_label}/{filename}: machine {alias!r} must be a mapping")
+                    continue
+                feishu_number = machine.get("feishu_number")
+                has_feishu = feishu_number is not None and str(feishu_number).strip() != ""
+                if not has_feishu:
+                    errors.append(f"{repo_label}/{filename}: machine {alias!r} must define feishu_number")
+                    continue
+                if isinstance(feishu_number, bool) or not isinstance(feishu_number, (str, int)):
+                    errors.append(f"{repo_label}/{filename}: machine {alias!r} feishu_number must be numeric")
+                    continue
+                feishu_text = str(feishu_number).strip()
+                if not re.fullmatch(r"[0-9]+", feishu_text):
+                    errors.append(f"{repo_label}/{filename}: machine {alias!r} feishu_number must be numeric")
+                    continue
+                canonical_number = feishu_text.zfill(3)
+                if canonical_number in seen_feishu:
+                    errors.append(f"{repo_label}/{filename}: duplicate feishu_number {canonical_number!r}")
+                    continue
+                seen_feishu.add(canonical_number)
+        elif filename == "test_reviewers.yaml":
+            reviewers = data.get("reviewers")
+            if not isinstance(reviewers, list) or not reviewers:
+                errors.append(f"{repo_label}/{filename}: reviewers must be a non-empty list")
+                continue
+
+if errors:
+    raise SystemExit("; ".join(errors))
 PY
 }
 
@@ -364,16 +428,22 @@ for alias, machine in machines.items():
     token = tokens.get(alias)
     if not isinstance(token, str) or not token.strip():
         raise SystemExit(f"Agent Core token required for machine {alias!r}")
+    # The runtime endpoint is the device's current Feishu-published address,
+    # not a static node_host. A legacy node_host is still validated when
+    # present, but a Feishu-bound machine needs no stored address.
     host = machine.get("node_host")
-    try:
-        if not isinstance(host, str) or str(ipaddress.IPv4Address(host)) != host:
-            raise ValueError("non-canonical IPv4")
-    except ValueError:
-        raise SystemExit(f"Agent Core endpoint requires a literal IPv4 node_host for {alias!r}")
-    if mode == "legacy" and not any(ipaddress.IPv4Address(host) in ipaddress.IPv4Network(net)
-                                    for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")):
-        raise SystemExit(f"legacy TLS requires an RFC1918 IPv4 node_host for {alias!r}")
-    # Runtime uses https://<validated node_host>:15678; no endpoint override.
+    if host is not None and str(host).strip() != "":
+        try:
+            if not isinstance(host, str) or str(ipaddress.IPv4Address(host)) != host:
+                raise ValueError("non-canonical IPv4")
+        except ValueError:
+            raise SystemExit(f"Agent Core endpoint requires a literal IPv4 node_host for {alias!r}")
+        if mode == "legacy" and not any(ipaddress.IPv4Address(host) in ipaddress.IPv4Network(net)
+                                        for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")):
+            raise SystemExit(f"legacy TLS requires an RFC1918 IPv4 node_host for {alias!r}")
+    # Runtime uses https://<validated endpoint>:15678 with no override. Legacy
+    # TLS re-checks the live Feishu endpoint as RFC1918 when no node_host is
+    # stored here.
 
 ca_pem = data.get("agent_core_ca_pem", {})
 if not isinstance(ca_pem, dict):
@@ -413,6 +483,7 @@ require_runtime_inputs() {
     require_github_app_inputs
     require_private_local_inputs
     require_machine_policy
+    require_repo_policy
     require_secrets
 }
 
@@ -429,7 +500,7 @@ build_env_file() {
     {        printf 'DEPLOY_APPROVAL_RUNTIME_UID=%s\n' "$RUNTIME_UID"
         printf 'DEPLOY_APPROVAL_RUNTIME_GID=%s\n' "$RUNTIME_GID"
         printf 'AGENT_CORE_TLS_MODE=%s\n' "$tls_mode"
-        for key in GITHUB_REPOS POLL_ENABLED POLL_INTERVAL_SECONDS WEBHOOK_ENABLED GITHUB_WEBHOOK_SECRET DEPLOY_APPROVAL_BIND_IP; do
+        for key in GITHUB_REPOS POLL_ENABLED POLL_INTERVAL_SECONDS WEBHOOK_ENABLED GITHUB_WEBHOOK_SECRET DEPLOY_APPROVAL_BIND_IP DEPLOY_APPROVAL_EXCLUDED_PRS; do
             value="${!key:-}"
             if [ -n "$value" ]; then
                 printf '%s=%s\n' "$key" "$value"
@@ -498,13 +569,17 @@ cmd_preflight() {
 
     # 5. Machine policy content validation
     require_machine_policy
-    echo "OK: Machine policy content valid"
+    echo "OK: Legacy machine policy content valid"
 
-    # 6. Secrets content validation
+    # 6. Repo-scoped policy validation (actual authorization source)
+    require_repo_policy
+    echo "OK: Repository-scoped policy valid"
+
+    # 7. Secrets content validation
     require_secrets
     echo "OK: COS secrets content valid"
 
-    # 7. GitHub App key validation — REQUIRED
+    # 8. GitHub App key validation — REQUIRED
     require_github_repos
     require_github_app_inputs
     echo "OK: GitHub App private key valid"

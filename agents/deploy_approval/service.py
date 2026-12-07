@@ -70,6 +70,7 @@ from .github_state_proxy import (
     _build_history_block,
     VISIBLE_HISTORY_START_MARKER,
     VISIBLE_HISTORY_END_MARKER,
+    pr_scope_allows,
 )
 from .models import BuildInfo
 from .policy import Policy, PolicyError
@@ -349,6 +350,7 @@ class DeployController:
         self._cos_retries: dict[tuple[str, int, str, int], tuple[int, float]] = {}
         self._command_reply_tracking: set[tuple[str, int, int]] = set()
         self._command_reply_delivery: dict[tuple[str, int, int], bool] = {}
+        self._command_reply_outcomes: dict[tuple[str, int, int], dict] = {}
         # Bounded machine re-verifications per command reply, so a reply whose
         # snapshot keeps expiring across write boundaries can refresh there but
         # cannot loop on Agent Core. Keyed by repo/PR/comment; entries are
@@ -365,6 +367,7 @@ class DeployController:
         key = self._command_reply_key(repo, pr_number, comment_id)
         self._command_reply_tracking.add(key)
         self._command_reply_delivery.pop(key, None)
+        self._command_reply_outcomes.pop(key, None)
 
     def take_command_reply_delivery(
         self, repo: str, pr_number: int, comment_id: int,
@@ -372,6 +375,28 @@ class DeployController:
         key = self._command_reply_key(repo, pr_number, comment_id)
         self._command_reply_tracking.discard(key)
         return self._command_reply_delivery.pop(key, None)
+
+    def take_command_reply_outcome(
+        self, repo: str, pr_number: int, comment_id: int,
+    ) -> dict | None:
+        key = self._command_reply_key(repo, pr_number, comment_id)
+        outcome = self._command_reply_outcomes.pop(key, None)
+        return copy.deepcopy(outcome) if isinstance(outcome, dict) else None
+
+    def _record_command_reply_outcome(
+        self, repo: str, pr_number: int, comment_id: int, *,
+        result: str, topic: str, message: str,
+    ) -> None:
+        key = self._command_reply_key(repo, pr_number, comment_id)
+        if key not in self._command_reply_tracking:
+            return
+        self._command_reply_outcomes[key] = {
+            "result": result,
+            "topic": topic if isinstance(topic, str) else "command-error",
+            "message": message if isinstance(message, str) else "",
+        }
+        while len(self._command_reply_outcomes) > 256:
+            self._command_reply_outcomes.pop(next(iter(self._command_reply_outcomes)))
 
     def _record_command_reply_delivery(
         self, repo: str, pr_number: int, comment_id: int, delivered: bool,
@@ -515,6 +540,7 @@ class DeployController:
                     address_rows = []
                     confirmed_matches = []
                     identities_confirmed = True
+                    feishu_snapshot_unavailable = False
                     for machine in aliases:
                         try:
                             identity = self._policy_machine_identity(machine, repo)
@@ -526,6 +552,11 @@ class DeployController:
                             identity = None
                             repository_identity_confirmed = False
                         confirmed = self._machine_identity_is_confirmed(identity)
+                        if ((identity is None or isinstance(identity, dict))
+                                and self._machine_identity_blocking_reason(
+                                    machine, repo, identity,
+                                ) == "FEISHU_SNAPSHOT_UNAVAILABLE"):
+                            feishu_snapshot_unavailable = True
                         if isinstance(identity, dict):
                             identity_status = str(identity.get("status", "unconfirmed"))
                             identity_ref = hashlib.sha256(json.dumps(
@@ -564,6 +595,8 @@ class DeployController:
                         # is checked. Keep the actual resolution failure visible.
                         category = "machine_selector_resolution_failed"
                         identity_status = "confirmed"
+                    elif feishu_snapshot_unavailable:
+                        category = "machine_ip_snapshot_unavailable"
                     elif address_rows:
                         category = "machine_identity_unconfirmed"
                     elif identities_confirmed:
@@ -2056,6 +2089,9 @@ class DeployController:
 
         all_machine_groups = self._get_machine_groups_for_components(
             candidate["components"], repo,
+        )
+        all_machine_groups = self._verified_groups_for_components(
+            all_machine_groups, candidate["components"],
         )
         markdown = comments_mod.deploy_ready(
             repo, pr_number, current_head, candidate["builds"],
@@ -3626,13 +3662,35 @@ class DeployController:
                             if item in component_map]
         if len(drift_components) != len(current_pending_ids):
             drift_components = []
-        if (not confirmed_endpoints or not requested_endpoint
-                or requested_endpoint not in confirmed_endpoints
-                or not drift_components):
+        # Each refusal now has its own explicit reason. No reason claims
+        # runtime image drift unless drift_components is non-empty.
+        if not requested_endpoint:
+            # The selector carries no address at all.
             await self._post_command_reply(
                 repo, pr_number, comment_id,
-                "重新部署审批必须明确使用当前仓库已确认的实际机器 IP，这次没有发送部署请求。",
-                topic="runtime-redeploy-requires-ip",
+                "重新部署审批缺少机器地址，这次没有发送部署请求。",
+                topic="runtime-redeploy-address-missing",
+            )
+            return state, state, False, False, True
+        if not confirmed_endpoints:
+            await self._post_command_reply(
+                repo, pr_number, comment_id,
+                "当前仓库策略没有已确认的机器地址，这次没有发送部署请求。",
+                topic="runtime-redeploy-no-policy-endpoints",
+            )
+            return state, state, False, False, True
+        if requested_endpoint not in confirmed_endpoints:
+            await self._post_command_reply(
+                repo, pr_number, comment_id,
+                "请求的地址不在当前仓库已确认的机器地址内，这次没有发送部署请求。",
+                topic="runtime-redeploy-endpoint-unconfirmed",
+            )
+            return state, state, False, False, True
+        if not drift_components:
+            await self._post_command_reply(
+                repo, pr_number, comment_id,
+                "目前还没有确认到需要重新部署的镜像差异，这次没有发送部署请求。",
+                topic="runtime-redeploy-no-drift",
             )
             return state, state, False, False, True
         allowed_endpoints = [
@@ -3647,7 +3705,7 @@ class DeployController:
         if not selected_endpoint:
             await self._post_command_reply(
                 repo, pr_number, comment_id,
-                "无法确认这次重新部署对应的安全机器 IP，这次没有发送部署请求。",
+                "请求的地址不在允许的漂移组件端点内，这次没有发送部署请求。",
                 topic="runtime-redeploy-endpoint-unconfirmed",
             )
             return state, state, False, False, True
@@ -4283,6 +4341,7 @@ class DeployController:
                     repo, pr_number, comment_id,
                     selector_reason + "这次没有执行部署审批。",
                     topic=f"approve-deploy-{selector_category.replace('_', '-')}",
+                    result="rejected",
                 )
                 return True
             except Exception as exc:
@@ -4301,6 +4360,7 @@ class DeployController:
                     repo, pr_number, comment_id,
                     selector_reason + "这次没有执行部署审批。",
                     topic=f"approve-deploy-{selector_category.replace('_', '-')}",
+                    result="rejected",
                 )
                 return True
 
@@ -5222,6 +5282,9 @@ class DeployController:
                 async def announce_post_sent(*, uncertain: bool = False) -> bool:
                     nonlocal persisted_lifecycle_state, deployment_started_notice_posted
                     state["status"] = "deploying"
+                    command_args = state.get("command", {}).get("args", {})
+                    if isinstance(command_args, dict):
+                        command_args["post_response_confirmed"] = not uncertain
                     started_written = await self._write_lifecycle_with_history(
                         repo, pr_number, state,
                         await self._deployment_progress_markdown(
@@ -5695,17 +5758,17 @@ class DeployController:
                 uncertain_args = {
                     "machine": machine_alias,
                     "actor": actor,
+                    "round_id": round_id,
                     "node_id": node_id,
                     "node_host": selected_endpoint,
                     **approved_deployment_identity,
                     "deployment_request_submitted": deployment_request_submitted,
                     "pending_component_ids": [component_id],
                 }
-                if (isinstance(previous_args, dict)
-                        and "execution_started_at" in previous_args):
-                    uncertain_args["execution_started_at"] = previous_args[
-                        "execution_started_at"
-                    ]
+                if isinstance(previous_args, dict):
+                    for key in ("execution_started_at", "post_response_confirmed"):
+                        if key in previous_args:
+                            uncertain_args[key] = previous_args[key]
                 uncertain_command = {
                     "comment_id": comment_id,
                     "kind": "approve_deploy",
@@ -5813,6 +5876,7 @@ class DeployController:
                     )
                     retry_commands = sorted(self._authorized_approval_commands(
                         verified_groups,
+                        remaining_components,
                     ))
                 except Exception:
                     retry_commands = []
@@ -9127,12 +9191,18 @@ class DeployController:
             targets = list(getattr(policy_machine, "targets", []) or [])
             platform_verified = bool(policy_machine is not None and platform_values)
 
+            # Static compatibility (targets/platforms/variants/driver_paths)
+            # is computed for every authorized machine regardless of Feishu
+            # identity or IP availability.  Identity, endpoint safety, and
+            # Agent Core verification are gated separately so that when the
+            # Feishu snapshot is stale the reply still enumerates the machines
+            # that *could* approve once identity resolves.
             platform_mismatch = False
             platform_unverified_component = False
             variant_mismatch = False
             driver_path_mismatch = False
             target_mismatch = False
-            if policy_configured and repo_authorized:
+            if policy_configured:
                 for comp in components:
                     if not isinstance(comp, dict):
                         continue
@@ -9173,7 +9243,7 @@ class DeployController:
 
                     if platform_ok and variant_ok and driver_path_ok:
                         compatible_ids.append(component_id)
-            elif components:
+            else:
                 target_mismatch = False
 
             if target_mismatch:
@@ -11712,6 +11782,50 @@ class DeployController:
         """True only when the round proves no ``/request_deploy`` was submitted."""
         return cls._deployment_request_submitted_fact(state) is False
 
+    @staticmethod
+    def _deployment_post_outcome_for_command(
+        state: dict, head_sha: str, comment_id: int,
+    ) -> str | None:
+        """Classify a durable current-round deploy POST outcome, if available."""
+        if (not isinstance(state, dict) or state.get("head_sha") != head_sha
+                or not isinstance(head_sha, str)
+                or not re.fullmatch(r"[0-9a-f]{40}", head_sha)
+                or type(comment_id) is not int or comment_id <= 0):
+            return None
+        try:
+            current_round_id = round_id_for_state(state)
+        except (TypeError, ValueError):
+            return None
+        command = state.get("command")
+        args = command.get("args") if isinstance(command, dict) else None
+        if (not isinstance(command, dict)
+                or command.get("kind") != "approve_deploy"
+                or command.get("comment_id") != comment_id
+                or command.get("phase") != "uncertain"
+                or state.get("status") != "deploying"
+                or not isinstance(args, dict)
+                or args.get("round_id") != current_round_id):
+            return None
+        try:
+            execution_started_at = float(args.get("execution_started_at", 0))
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(execution_started_at) or execution_started_at <= 0:
+            return None
+        attempts = state.get("approve_attempts")
+        has_uncertain_attempt = any(
+            isinstance(attempt, dict)
+            and attempt.get("comment_id") == comment_id
+            and attempt.get("outcome") == "uncertain"
+            for attempt in (attempts if isinstance(attempts, list) else [])
+        )
+        if not has_uncertain_attempt:
+            return None
+        return (
+            "confirmed_sent" if args.get("post_response_confirmed") is True
+            else "attempted_unknown"
+        )
+
     @classmethod
     def _approval_retry_status(cls, state: dict) -> str:
         return "deploy-requested" if cls._deployment_request_was_submitted(state) else "deploy-ready"
@@ -11813,11 +11927,20 @@ class DeployController:
     ) -> str:
         status = display_status or self._approval_retry_status(state)
         deployed_ids = _component_id_set(state.get("deployments", []))
-        remaining = [
-            component for component in state.get("components", [])
-            if isinstance(component, dict)
-            and component.get("component_id") not in deployed_ids
-        ]
+        runtime_redeploy = state.get("runtime_redeploy") if isinstance(state, dict) else None
+        if runtime_redeploy:
+            pending_ids = self._runtime_redeploy_pending_ids(state)
+            remaining = [
+                component for component in state.get("components", [])
+                if isinstance(component, dict)
+                and component.get("component_id") in pending_ids
+            ]
+        else:
+            remaining = [
+                component for component in state.get("components", [])
+                if isinstance(component, dict)
+                and component.get("component_id") not in deployed_ids
+            ]
         progress_notes = list(gate_note or [])
         command = state.get("command", {}) if isinstance(state, dict) else {}
         command_args = command.get("args", {}) if isinstance(command, dict) else {}
@@ -11843,7 +11966,10 @@ class DeployController:
             )
         markdown = await self._deploy_requested_markdown(
             repo, pr_number, state.get("head_sha", ""),
-            state.get("components", []), machine_groups,
+            state.get("components", []),
+            self._verified_groups_for_components(
+                machine_groups, remaining,
+            ),
             display_status=status, test_only=test_only,
             gate_note=progress_notes, deployments=deployments,
             _suppress_approval_commands=command_pending,
@@ -13572,6 +13698,8 @@ class DeployController:
         """Watcher-only projection. HTTP handlers never call this writer."""
         if self.evidence_service is None:
             return
+        if not pr_scope_allows(self.config, repo, pr_number):
+            return
         pr = await self.proxy.get_pr(repo, pr_number)
         if (not isinstance(pr, dict) or pr.get("state") not in {"open", "closed"}
                 or pr.get("draft")
@@ -14619,9 +14747,29 @@ class DeployController:
             item.get("component_id") for item in components
             if isinstance(item, dict) and isinstance(item.get("component_id"), str)
         }
+        if not component_ids:
+            return []
         result = []
         for source in groups if isinstance(groups, list) else []:
             if not isinstance(source, dict):
+                continue
+            # Static relevance gate: only full static compatibility counts.
+            # compatible_component_ids records machines where the same
+            # component satisfies target AND platform AND applicable variant
+            # AND applicable driver_path together.  The separate
+            # target_ids / variant_ids / driver_path_ids sets are diagnostic
+            # records of which individual checks passed or failed — they must
+            # not be used as compatibility fallbacks, because a machine that
+            # shares the same driver but a different driver_path would be
+            # wrongly included.
+            static_compatible = {
+                value for value in source.get("compatible_component_ids", [])
+                if isinstance(value, str)
+            } if isinstance(source.get("compatible_component_ids", []), (list, tuple, set)) else set()
+            static_match = static_compatible
+            if not static_match:
+                continue
+            if not component_ids.intersection(static_match):
                 continue
             group = copy.deepcopy(source)
             for field in ("component_ids", "required_component_ids",
@@ -14759,6 +14907,10 @@ class DeployController:
 
     async def refresh_machine_projection(self, repo: str, pr_number: int) -> str:
         """Serially refresh machine compatibility, runtime images, and lifecycle projection."""
+        if not pr_scope_allows(self.config, repo, pr_number):
+            # This method rewrites lifecycle state and the Summary; an
+            # excluded PR must never be projected by this process.
+            return "stale"
         try:
             pr_data = await self.proxy.get_pr(repo, pr_number)
             state = await self.proxy.read_hidden_state(repo, pr_number)
@@ -15526,6 +15678,10 @@ class DeployController:
         "command_not_found": "无法识别这条命令。",
         "machine_not_unique": "这个机器选择器对应多台机器，无法唯一确定审批目标。",
         "machine_selector_not_found": "找不到你填写的机器。",
+        "machine_ip_snapshot_unavailable": (
+            "当前飞书设备快照无法确认，暂时无法确认这个 IP 对应哪台机器；"
+            "请等待设备信息同步后重试。"
+        ),
     }
 
     _DETERMINISTIC_PARSE_ERRORS = frozenset({
@@ -15588,6 +15744,7 @@ class DeployController:
         "machine_endpoint_conflict",
         "unknown_machine_ip",
         "unknown_machine_alias",
+        "machine_ip_snapshot_unavailable",
         "machine_component_incompatible",
         "machine_connection_failed",
         "machine_credentials_missing",
@@ -15717,6 +15874,9 @@ class DeployController:
                 "machine_directory_unavailable": "当前仓库的机器目录暂不可用，无法确认审批目标。",
                 "machine_repository_authorization_unavailable": "当前仓库的机器授权当前不可用，无法确认审批目标。",
                 "unknown_machine_ip": "在当前仓库授权机器列表中找不到这个 IP 对应的机器。",
+                "machine_ip_snapshot_unavailable": (
+                    "当前飞书设备快照无法确认，暂时无法确认这个 IP 对应哪台机器。"
+                ),
                 "unknown_machine_alias": "在当前仓库授权机器列表中找不到你填写的机器别名。",
                 "machine_identity_unconfirmed": "这台机器的飞书身份或当前地址尚未确认，暂时不能审批。",
                 "machine_endpoint_conflict": "这个机器地址存在设备冲突，当前无法安全确认它属于哪台机器。",
@@ -15983,6 +16143,10 @@ class DeployController:
             "deploy-status",
             "deploy-help",
         }
+        _guidance_skip_topics = {
+            "deploy-status",
+            "deploy-help",
+        }
         rejected_topic = topic not in successful_topics and (
             topic.startswith((
                 "runtime-redeploy-", "request-deploy-", "approve-deploy-",
@@ -16015,6 +16179,18 @@ class DeployController:
         else:
             effective_result = "accepted"
         rejected_reply = effective_result == "rejected"
+        reply_outcome_message = message
+        if effective_result == "uncertain":
+            # This is recorded before the first GitHub read. Until the current
+            # HEAD/round/comment-bound lifecycle state is available, recovery
+            # must not inherit wording that claims a deployment was sent.
+            reply_outcome_message = (
+                "处理结果暂时无法确认，当前无法确认部署请求是否发送；请勿重复审批。"
+            )
+        self._record_command_reply_outcome(
+            repo, pr_number, comment_id, result=effective_result,
+            topic=topic, message=reply_outcome_message,
+        )
         try:
             pr = await self.proxy.get_pr(repo, pr_number)
             state = await self.proxy.read_hidden_state(repo, pr_number)
@@ -16051,6 +16227,16 @@ class DeployController:
         has_current_head_state = (
             isinstance(state, dict) and state.get("head_sha") == head
         )
+        deployment_post_outcome = self._deployment_post_outcome_for_command(
+            state, head, comment_id,
+        )
+        uncertain_reply_lead = {
+            "confirmed_sent": "部署请求已确认发送，实际运行结果尚待确认；请勿重复审批。",
+            "attempted_unknown": "已尝试发送部署请求，但是否送达尚无法确认；请勿重复审批。",
+        }.get(
+            deployment_post_outcome,
+            "这条命令的处理结果暂时无法确认，当前无法确认部署请求是否发送；请勿重复审批。",
+        )
         if has_current_head_state:
             round_id = round_id_for_state(state)
         else:
@@ -16073,6 +16259,7 @@ class DeployController:
         }
         source_comment_identity: tuple[str, str, str] | None = None
         safe_guidance_used = False
+        reason = ""
         if error or rejected_reply:
             source_context_started_at = time.monotonic()
             try:
@@ -16093,14 +16280,21 @@ class DeployController:
                     str(source_user.get("id", "")),
                     str(source_user.get("login", "")).casefold(),
                 )
-            reason = ""
             if rejected_reply:
                 classification_started_at = time.monotonic()
                 parsed, parse_error = self._parse_command_error(
                     source_body if isinstance(source_body, str) else "",
                     comment_id=comment_id,
                 )
-                reason = self._command_error_reason(
+                recovered_blocks = message.split("\n\n") if isinstance(message, str) else []
+                recovered_reason = (
+                    recovered_blocks[1].partition("：")[2].strip()
+                    if (len(recovered_blocks) > 1
+                        and recovered_blocks[0].strip() == self._FAILURE_PREFIX
+                        and recovered_blocks[1].startswith("原因："))
+                    else ""
+                )
+                reason = recovered_reason or self._command_error_reason(
                     command_kind=(
                         parsed.intent if isinstance(parsed.intent, str) and parsed.intent
                         else parsed.kind if isinstance(parsed.kind, str) else ""
@@ -16118,8 +16312,13 @@ class DeployController:
                 )
             guidance_started_at = time.monotonic()
             try:
+                # A malformed command must not suppress the stage-correct next
+                # step: the guidance is still generated from the live lifecycle
+                # label and status, allowing one bounded machine refresh when the
+                # cache is missing. Unverified addresses are filtered later by
+                # the unified safe-guidance builder.
                 guidance = await self._lifecycle_next_action_guidance(
-                    repo, pr_number, detail=False, cache_only=False,
+                    repo, pr_number, detail=False,
                     cache_validation_keys=guidance_cache_keys,
                     reply_context=lifecycle_reply_context,
                 )
@@ -16135,8 +16334,11 @@ class DeployController:
                 )
             elif effective_result == "uncertain":
                 message = self._format_user_reply(
-                    "部署请求已发出，结果尚待确认；请勿重复审批。", guidance,
+                    uncertain_reply_lead, guidance,
                 )
+            elif normalized_topic in _guidance_skip_topics:
+                # Handler already composed lead + next_step; do not append again.
+                pass
             else:
                 message = self._format_user_reply(message, guidance)
         else:
@@ -16154,8 +16356,11 @@ class DeployController:
                 )
             if effective_result == "uncertain":
                 message = self._format_user_reply(
-                    "部署请求已发出，结果尚待确认；请勿重复审批。", guidance,
+                    uncertain_reply_lead, guidance,
                 )
+            elif normalized_topic in _guidance_skip_topics:
+                # Handler already composed lead + next_step; do not append again.
+                pass
             else:
                 message = self._format_user_reply(message, guidance)
         try:
@@ -16563,10 +16768,17 @@ class DeployController:
         if (result not in {"accepted", "rejected", "uncertain"}
                 or not isinstance(comment_id, int) or comment_id <= 0):
             return False
+        # Preserve the fully formatted, source-bound result before any further
+        # GitHub reads can time out. The watcher may then retry only this reply.
+        self._record_command_reply_outcome(
+            repo, pr_number, comment_id, result=result,
+            topic=topic, message=message,
+        )
         expected_components_snapshot = (
             self._canonical_component_snapshot(expected_state.get("components", []))
             if isinstance(expected_state, dict) else None
         )
+
         try:
             origin = await self.proxy.get_comment(repo, comment_id)
             comments = await self.proxy.get_issue_comments(repo, pr_number)
@@ -16916,7 +17128,7 @@ class DeployController:
                 # so reusing it would guarantee an immediate expiry and the
                 # very reply/Summary divergence this refresh exists to avoid.
                 refreshed_guidance = await self._lifecycle_next_action_guidance(
-                    repo, pr_number, detail=False, cache_only=False,
+                    repo, pr_number, detail=False,
                     cache_validation_keys=refreshed_cache_keys,
                     reply_context=refreshed_reply_context,
                 )
@@ -17367,31 +17579,28 @@ class DeployController:
             )
         return lines
 
-    def _authorized_approval_commands(self, groups: list[dict]) -> set[str]:
+    def _authorized_approval_commands(self, groups: list[dict], components: list[dict]) -> set[str]:
         """Return the approval commands one verified snapshot authorizes.
 
-        Mirrors the command rules used by the guidance builder: only an
-        authorized machine with a confirmed identity, an approvable endpoint,
-        coverage of the components that snapshot is scoped to, an address bound
-        to exactly one machine, and the active development machine scope produce
-        a command. The snapshot passed in is already scoped to the components
-        the reply covers, so its required component set defines what a bare
-        ``/approve_deploy`` would have to cover.
+        The scope of what a bare ``/approve_deploy`` would have to cover is
+        the real remaining pending components from the current HEAD, NOT the
+        union of every candidate machine's ``required_component_ids``: the
+        union would omit any component that has no compatible machine at all,
+        and would then wrongly authorize a bare command whose single verified
+        IP cannot cover the missing component. The snapshot passed in is
+        scoped to the components the reply covers, so each machine's verified
+        endpoint must be checked against that full scope.
         """
+        full_scope_ids: set[str] = set()
+        for component in components if isinstance(components, list) else []:
+            component_id = component.get("component_id")
+            if isinstance(component_id, str):
+                full_scope_ids.add(component_id)
+        if not full_scope_ids:
+            return set()
         scoped_groups = self._machine_groups_for_command_scope(
             groups if isinstance(groups, list) else [],
         )
-        reply_scope_ids: set[str] = set()
-        for group in scoped_groups:
-            if not isinstance(group, dict):
-                continue
-            group_ids = set(group.get("component_ids", [])) if isinstance(
-                group.get("component_ids"), (list, tuple, set),
-            ) else set()
-            required_ids = set(group.get("required_component_ids", group_ids)) \
-                if isinstance(group.get("required_component_ids", group_ids),
-                              (list, tuple, set)) else group_ids
-            reply_scope_ids |= {value for value in required_ids if isinstance(value, str)}
         rows: list[tuple[str, str, str, set[str]]] = []
         for group in scoped_groups:
             if (not isinstance(group, dict)
@@ -17404,7 +17613,7 @@ class DeployController:
             if not alias:
                 continue
             group_ids = set(group.get("component_ids", []))
-            required_ids = set(group.get("required_component_ids", group_ids))
+            required_ids = {x for x in set(group.get("required_component_ids", group_ids)) if x in full_scope_ids}
             if not required_ids:
                 continue
             endpoints = [
@@ -17426,7 +17635,7 @@ class DeployController:
                 endpoint_ip = self._canonical_primary_ipv4(endpoint.get("ip", ""))
                 endpoint_ids = {
                     value for value in endpoint.get("component_ids", [])
-                    if isinstance(value, str) and value
+                    if isinstance(value, str) and value and value in full_scope_ids
                 }
                 if not endpoint_ip or not endpoint_ids:
                     continue
@@ -17445,8 +17654,13 @@ class DeployController:
             commands.add(f"/approve_deploy machine={endpoint_ip}")
             # A bare command means one machine covers everything this snapshot
             # is scoped to, exactly as the renderer requires full coverage of
-            # the whole component list.
-            if reply_scope_ids and reply_scope_ids.issubset(endpoint_ids):
+            # the whole component list. Only the real remaining components
+            # (``full_scope_ids``) define that list; the union of candidate
+            # ``required_component_ids`` is not authoritative — a component
+            # with no compatible machine would otherwise be silently dropped
+            # from the check and a bare command could approve a machine that
+            # cannot reach it.
+            if full_scope_ids and full_scope_ids.issubset(endpoint_ids):
                 full_machine_ids.add(physical_id)
                 full_machine_aliases.add(alias)
         scoped_alias = self._approval_machine_scope_alias()
@@ -17458,7 +17672,7 @@ class DeployController:
         return commands
 
     def _approval_commands_still_authorized(
-        self, message: str, groups: list[dict],
+        self, message: str, groups: list[dict], components: list[dict],
     ) -> bool:
         """Return True when every approval command in ``message`` is still valid.
 
@@ -17473,7 +17687,7 @@ class DeployController:
         ]
         if not shown:
             return True
-        authorized = self._authorized_approval_commands(groups)
+        authorized = self._authorized_approval_commands(groups, components or [])
         return all(command in authorized for command in shown)
 
     def _runtime_mismatch_detail_lines(
@@ -17743,8 +17957,7 @@ class DeployController:
         for key in remember_keys:
             self._remember_machine_adaptation(
                 key,
-                reply_groups if key[6] == reply_cache_key[6] and reply_groups
-                else verified_groups,
+                reply_groups if key[6] == reply_cache_key[6] else verified_groups,
             )
         # "Usable" means the reply's own snapshot now holds at least one
         # endpoint actually re-verified for the components it must show. A
@@ -17787,6 +18000,12 @@ class DeployController:
             "summary_cache_key": full_cache_key,
             "projection": projection_version,
             "status": status,
+            # The exact remaining components this reply snapshot was scoped to:
+            # the caller derives it from state once, so the command authorization
+            # gate uses the real scope instead of re-deriving it from candidate
+            # machines (which would omit components that have no compatible
+            # machine).
+            "reply_components": reply_components,
         }
 
     async def _sync_summary_with_final_machine_snapshot(
@@ -18027,7 +18246,7 @@ class DeployController:
             # approval command it shows; an address that dropped out of
             # verification (or an approvability change) must not be carried
             # over from the expired snapshot, so degrade both sides instead.
-            if not self._approval_commands_still_authorized(message, bound_groups):
+            if not self._approval_commands_still_authorized(message, bound_groups, verification.get("reply_components", [])):
                 logger.info(
                     "reply guidance rebuild unavailable and old commands no longer "
                     "authorized %s#%s comment_id=%s",
@@ -18069,7 +18288,7 @@ class DeployController:
         # The rebuilt guidance must be backed by the same fresh snapshot. If it
         # names a command this snapshot does not authorize (for example the
         # rebuild fell back to a wider machine scope), do not publish it.
-        if not self._approval_commands_still_authorized(rebuilt, bound_groups):
+        if not self._approval_commands_still_authorized(rebuilt, bound_groups, verification.get("reply_components", [])):
             logger.info(
                 "rebuilt reply guidance carries unauthorized approval command "
                 "%s#%s comment_id=%s",
@@ -18397,8 +18616,29 @@ class DeployController:
                     failed_stage="acceptance",
                 ))
             else:
+                # The scope of what a bare ``/approve_deploy`` would cover is
+                # the real remaining pending components from the current HEAD,
+                # not what candidate machines happen to report as required.
+                if isinstance(state, dict) and isinstance(state.get("components"), list):
+                    if state.get("runtime_redeploy"):
+                        pending_ids = self._runtime_redeploy_pending_ids(state)
+                        remaining_components = [
+                            component for component in state["components"]
+                            if isinstance(component, dict)
+                            and component.get("component_id") in pending_ids
+                        ]
+                    else:
+                        deployed_ids = _component_id_set(state.get("deployments", []))
+                        remaining_components = [
+                            component for component in state["components"]
+                            if isinstance(component, dict)
+                            and component.get("component_id") not in deployed_ids
+                        ]
+                else:
+                    remaining_components = []
                 retry_commands = sorted(self._authorized_approval_commands(
                     machine_groups if isinstance(machine_groups, list) else [],
+                    remaining_components,
                 ))
                 next_step = "\n".join(comments_mod.stage_next_action_lines(
                     "failed", repo=repo, pr_number=pr_number,
@@ -18658,6 +18898,27 @@ class DeployController:
                 value for value in group.get("compatible_component_ids", [])
                 if isinstance(value, str)
             } if isinstance(group.get("compatible_component_ids", []), (list, tuple, set)) else set()
+            # Only full static compatibility counts here too — target_ids /
+            # variant_ids / driver_path_ids are diagnostic records of which
+            # individual checks passed or failed and must not rescue a machine
+            # whose driver_path (for example) actually mismatches.
+            static_match = compatible_ids
+            # Gate: only show machine-level diagnostics when the machine has
+            # explicit static compatibility evidence for the current
+            # components.  When Feishu is down compatible_ids may be empty,
+            # but _get_machine_groups_for_components still computed it for
+            # statically compatible machines; machines with no compatible
+            # component must never leak into the reply.
+            if requested_ids and not static_match:
+                continue
+            # With no explicitly pending components, do not enumerate
+            # machines at all: merge their blocking reasons into the overall
+            # picture and stop here.
+            if not requested_ids:
+                for reason in group.get("blocking_reasons", []) or []:
+                    if isinstance(reason, str):
+                        present.add(reason)
+                continue
             if requested_ids and compatible_ids and not requested_ids.intersection(compatible_ids):
                 continue
             # Avoid dumping machines that are statically incompatible with
@@ -19670,6 +19931,9 @@ class DeployController:
                             cache_components = list(components)
                             reused_projection_cache = True
                     if not reused_projection_cache:
+                        # A cache miss never suppresses the stage-correct next
+                        # step: perform the bounded, verified machine refresh so
+                        # the reply can still offer the real approval command.
                         try:
                             groups_to_verify = self._exclude_unconfirmed_history_endpoints(
                                 groups_to_verify, state, repo,
@@ -22346,6 +22610,10 @@ class DeployController:
         Called by the watcher before processing commands each cycle.
         Handles uncertain command state and status label projection.
         """
+        if not pr_scope_allows(self.config, repo, pr_number):
+            # Label projection is a GitHub write; an excluded/out-of-scope PR
+            # must never be reconciled by this process.
+            return
         state = await self.proxy.read_hidden_state(repo, pr_number)
         pr_data = await self.proxy.get_pr(repo, pr_number)
         if inspect.isawaitable(pr_data):
@@ -22798,6 +23066,9 @@ class DeployController:
                 else:
                     all_machine_groups = self._get_machine_groups_for_components(
                         components, repo,
+                    )
+                    all_machine_groups = self._verified_groups_for_components(
+                        all_machine_groups, components,
                     )
                     markdown = comments_mod.deploy_ready(
                         repo, pr_number, current_head, build_infos,
@@ -24393,6 +24664,15 @@ class DeployController:
 
         Returns True if the command was handled (cursor advances).
         """
+        # Business entry point: a command from a PR this process does not own
+        # (local dev scope or a production exclusion) must never execute. The
+        # Watcher filters earlier, but dispatch is the last authoritative guard.
+        if not pr_scope_allows(self.config, repo, pr_number):
+            logger.warning(
+                "command rejected outside configured PR scope repo=%s pr=%s",
+                repo, pr_number,
+            )
+            return True
         # Re-read the comment to verify author identity
         author_id, author_login = await self.proxy.comment_identity(
             repo, comment_id
