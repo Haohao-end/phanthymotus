@@ -288,6 +288,23 @@ def _component_id_set(deployments: list[dict]) -> set[str]:
     return deployed
 
 
+def _pending_component_id_set(components: list[dict]) -> set[str]:
+    """Ids of a component snapshot (singular ``component_id`` schema).
+
+    ``_component_id_set`` reads deployment rows, which carry ``component_ids``
+    lists and a ``phase``; component snapshots use the singular
+    ``component_id`` field and have no phase. Feeding components to
+    ``_component_id_set`` therefore silently returns an empty set, which
+    would empty the whole pending scope for rendering.
+    """
+    return {
+        item.get("component_id") for item in components
+        if isinstance(item, dict)
+        and isinstance(item.get("component_id"), str)
+        and item.get("component_id")
+    } if isinstance(components, list) else set()
+
+
 _REVIEW_ACTIVE_STATUSES = {
     "queued",
     "running",
@@ -2099,6 +2116,7 @@ class DeployController:
             machine_groups=all_machine_groups,
             components=candidate["components"],
             approval_machine_scope=self._approval_machine_scope_alias(),
+            pending_component_ids=_pending_component_id_set(candidate["components"]),
         )
         try:
             written = await self._write_lifecycle_with_history(
@@ -2653,7 +2671,9 @@ class DeployController:
         ]
         try:
             groups = (
-                self._runtime_redeploy_machine_groups(restored, remaining, repo)
+                self._runtime_redeploy_machine_groups(
+                    restored, self._runtime_redeploy_pending_components(restored), repo,
+                )
                 if restored.get("runtime_redeploy") else
                 self._get_machine_groups_for_components(remaining, repo)
             )
@@ -2770,6 +2790,208 @@ class DeployController:
             )
             return "unknown", None
 
+    def _machine_owner_logins(self, alias: str, repo: str) -> list[str]:
+        """Validated, de-duplicated GitHub owner logins of one machine."""
+        if not isinstance(alias, str) or not alias:
+            return []
+        try:
+            current_machine = self.policy.get_machine(alias, repo=repo)
+        except Exception:
+            return []
+        configured_owners = getattr(current_machine, "owners", [])
+        owners = configured_owners if isinstance(
+            configured_owners, (list, tuple, set),
+        ) else []
+        return sorted({
+            owner.strip() for owner in owners
+            if isinstance(owner, str) and _LOGIN_RE.fullmatch(owner.strip())
+            and not owner.strip().casefold().endswith("[bot]")
+        }, key=str.casefold)
+
+    @staticmethod
+    def _pr_author_login(pr: dict | None) -> str:
+        user = pr.get("user", {}) if isinstance(pr, dict) else {}
+        return (str(user.get("login", "") or "").strip()
+                if isinstance(user, dict) else "")
+
+    @staticmethod
+    def _static_display_eligible(group) -> bool:
+        """Static display/notification eligibility for one machine group.
+
+        Repository authorization with a unique machine binding is enough to
+        display a compatible machine and its real Owner. The real-time Feishu
+        identity and endpoint checks are deliberately excluded: a Feishu or
+        Agent Core outage must not make static candidates disappear or hide
+        their Owners. Approval commands keep their own live gates.
+        """
+        if not isinstance(group, dict):
+            return False
+        if "static_eligible" in group:
+            return group.get("static_eligible") is True
+        reasons = {
+            str(value or "").strip().upper()
+            for value in group.get("blocking_reasons", [])
+            if isinstance(value, str)
+        } if isinstance(group.get("blocking_reasons"), (list, tuple, set)) else set()
+        return bool(
+            group.get("repository_scope_authorized") is True
+            and not reasons.intersection({
+                "MACHINE_NOT_BOUND", "IP_CONFLICT", "MACHINE_NOT_AUTHORIZED",
+                "REPOSITORY_POLICY_MISSING", "OWNER_NOT_CONFIGURED",
+            })
+        )
+
+    def _offline_owner_reminders(
+        self, offline_groups: list[dict], verification_components: list[dict],
+        repo: str, pr: dict | None, test_only: bool,
+    ) -> list[str]:
+        """Describe blocked candidate machines without any @-mention.
+
+        The candidate set comes from the STATIC machine picture of the CURRENT
+        pending components (partial compatibility included).  A machine is
+        "offline" only because it has no verified endpoint covering those
+        components; static compatibility alone never qualifies as online.
+        Owner names are always displayed; the single unified @-mention line is
+        emitted by the caller so online and offline owners are never mentioned
+        twice.
+        """
+        if not offline_groups or not verification_components:
+            return []
+        requested_ids = {
+            item.get("component_id") for item in verification_components
+            if isinstance(item, dict) and isinstance(item.get("component_id"), str)
+        }
+        if not requested_ids:
+            return []
+        test_author = self._pr_author_login(pr) if test_only else ""
+        lines: list[str] = []
+        for group in offline_groups:
+            if not isinstance(group, dict):
+                continue
+            alias = str(group.get("alias", "") or "").strip()
+            if not alias:
+                continue
+            # Repository static authorization + unique binding is enough to
+            # describe the machine and its real Owner; the live Feishu/endpoint
+            # failure is the very reason it is listed as offline.
+            if not self._static_display_eligible(group):
+                continue
+            compatible_ids = {
+                value for value in group.get("compatible_component_ids", [])
+                if isinstance(value, str)
+            } if isinstance(group.get("compatible_component_ids", []), (list, tuple, set)) else set()
+            compatible_ids.intersection_update(requested_ids)
+            if not compatible_ids:
+                continue
+            owners = self._machine_owner_logins(alias, repo)
+            if test_only and test_author:
+                owners = [owner for owner in owners
+                          if owner.casefold() == test_author.casefold()]
+            if not owners:
+                continue
+            detail = self._machine_diagnostic_detail(group)
+            component_label = self._component_summary_labels(
+                sorted(compatible_ids), verification_components,
+            )
+            fields = [f"机器 `{alias}`"]
+            if component_label:
+                fields.append(f"兼容组件：{component_label}")
+            fields.append(f"负责人：{'、'.join(owners)}")
+            lines.append(
+                f"- {'；'.join(fields)}：{detail}"
+                " 部署没有开始；恢复后执行 `/deploy_status` 查询进度。"
+            )
+        return lines
+
+    def _notice_owner_mentions(
+        self, groups, verification_components, repo: str, pr: dict | None,
+        test_only: bool,
+    ) -> list[str]:
+        """Authorized Owners of every statically relevant candidate machine.
+
+        Notification targets are independent of whether a machine is online:
+        every candidate machine compatible with the current pending components
+        contributes its owner names once (case-insensitive), TEST ONLY limits
+        the result to the PR author when that author owns the machine, and a
+        missing author notifies nobody.
+
+        Eligibility is the repository STATIC authorization plus a unique
+        machine binding, never the real-time Feishu identity/endpoint check.
+        An unconfirmed live identity must not suppress the Owner notification
+        for an otherwise authorized machine.
+        """
+        requested_ids = {
+            item.get("component_id") for item in verification_components or []
+            if isinstance(item, dict) and isinstance(item.get("component_id"), str)
+        }
+        if not requested_ids:
+            return []
+        test_author = self._pr_author_login(pr) if test_only else ""
+        mentions: dict[str, str] = {}
+        for group in groups if isinstance(groups, list) else []:
+            if not isinstance(group, dict):
+                continue
+            alias = str(group.get("alias", "") or "").strip()
+            if not alias:
+                continue
+            # Static display eligibility only. Approval commands still require
+            # the live repo_authorized/identity/endpoint gates elsewhere.
+            if not self._static_display_eligible(group):
+                continue
+            compatible_ids = {
+                value for value in group.get("compatible_component_ids", [])
+                if isinstance(value, str)
+            } if isinstance(group.get("compatible_component_ids", []), (list, tuple, set)) else set()
+            if not compatible_ids.intersection(requested_ids):
+                continue
+            owners = self._machine_owner_logins(alias, repo)
+            if test_only:
+                owners = [owner for owner in owners
+                          if test_author and owner.casefold() == test_author.casefold()]
+            for owner in owners:
+                mentions.setdefault(owner.casefold(), owner)
+        return [mentions[key] for key in sorted(mentions)]
+
+    @staticmethod
+    def _machine_groups_with_verified_components(groups, components):
+        """Groups that render a verified approval command for current components.
+
+        Mirrors the admission gate used by ``_machine_notice_lines`` so a
+        machine whose identity, authorization or endpoints failed is treated
+        as offline (and described with its real blocker) instead of being
+        hidden or misreported as online.
+        """
+        if not components:
+            return []
+        component_ids = {
+            item.get("component_id") for item in components
+            if isinstance(item, dict) and isinstance(item.get("component_id"), str)
+        }
+        if not component_ids:
+            return []
+        result = []
+        for group in groups if isinstance(groups, list) else []:
+            if (not isinstance(group, dict)
+                    or group.get("repo_authorized") is not True
+                    or group.get("identity_confirmed") is not True
+                    or group.get("approval_available") is not True
+                    or not group.get("component_ids")):
+                continue
+            required_ids = set(group.get(
+                "required_component_ids", group.get("component_ids", []),
+            ))
+            required_ids.intersection_update(component_ids)
+            if not required_ids:
+                continue
+            if not any(
+                required_ids.intersection(set(endpoint.get("component_ids", [])))
+                for endpoint in group.get("verified_endpoints", [])
+                if isinstance(endpoint, dict)
+            ):
+                continue
+            result.append(group)
+        return result
+
     async def _ensure_request_deploy_notice(
         self, repo: str, pr_number: int, comment_id: int,
     ) -> bool:
@@ -2856,26 +3078,37 @@ class DeployController:
         test_only = self._is_test_only_pr(pr)
         runtime_bindings = state.get("runtime_redeploy", [])
         is_runtime_redeploy = isinstance(runtime_bindings, list) and bool(runtime_bindings)
-        if is_runtime_redeploy:
-            pending_ids = self._runtime_redeploy_pending_ids(state)
-            verification_components = [
-                component for component in components
-                if isinstance(component, dict)
-                and component.get("component_id") in pending_ids
-            ]
-            machine_groups = self._runtime_redeploy_machine_groups(
-                state, verification_components, repo,
-            )
-        else:
+
+        def current_scope() -> tuple[list[dict], list[dict]]:
+            """Current pending components and their static machine candidates.
+
+            Every notice element (approval commands, static candidates, blocked
+            machines, Owner @ list) must derive from this SAME scope: current
+            repository, current HEAD, current pending components and current
+            machine range. A policy-version change re-runs this so a stale
+            authorization snapshot never drives an Owner mention.
+            """
+            if is_runtime_redeploy:
+                pending_ids = self._runtime_redeploy_pending_ids(state)
+                scope_components = [
+                    component for component in components
+                    if isinstance(component, dict)
+                    and component.get("component_id") in pending_ids
+                ]
+                return scope_components, self._runtime_redeploy_machine_groups(
+                    state, scope_components, repo,
+                )
             deployed_ids = _component_id_set(state.get("deployments", []))
-            verification_components = [
+            scope_components = [
                 component for component in components
                 if isinstance(component, dict)
                 and component.get("component_id") not in deployed_ids
             ]
-            machine_groups = self._get_machine_groups_for_components(
-                verification_components, repo,
+            return scope_components, self._get_machine_groups_for_components(
+                scope_components, repo,
             )
+
+        verification_components, machine_groups = current_scope()
         projection_version = self._machine_projection_version(repo)
         machine_cache_key = self._machine_adaptation_cache_key(
             repo, pr_number, head_sha, round_id_for_state(state),
@@ -2896,12 +3129,103 @@ class DeployController:
                     machine_cache_key, verified_machine_groups,
                 )
             else:
+                # The authorization/projection snapshot changed while probing.
+                # Discard the probe AND re-read the static picture so stale
+                # candidates or Owners are never notified.
                 verified_machine_groups = []
+                verification_components, machine_groups = current_scope()
+        requested_ids = {
+            item.get("component_id") for item in verification_components
+            if isinstance(item, dict) and isinstance(item.get("component_id"), str)
+        }
+
+        def compatible_scope(group) -> set[str]:
+            """Current-pending components this static group is compatible with."""
+            values = group.get("compatible_component_ids", []) \
+                if isinstance(group, dict) else []
+            compatible_ids = {
+                value for value in values if isinstance(value, str)
+            } if isinstance(values, (list, tuple, set)) else set()
+            return compatible_ids.intersection(requested_ids)
+
+        def machine_scope(group) -> str:
+            if not isinstance(group, dict):
+                return ""
+            alias = str(group.get("alias", "") or "").strip()
+            if not alias or not self._development_machine_scope_allows(alias):
+                return ""
+            return alias
+
+        def static_in_display_scope(group) -> bool:
+            """Static candidate admission: machine range + static auth + component."""
+            return bool(
+                machine_scope(group)
+                and self._static_display_eligible(group)
+                and compatible_scope(group)
+            )
+
         command_lines = await self._machine_notice_lines(
-            verified_machine_groups, repo, mention_owners=True,
-            test_only=test_only, components=components, pr=pr,
+            verified_machine_groups, repo, mention_owners=False,
+            test_only=test_only, components=verification_components, pr=pr,
             groups_verified=True,
         )
+        # Static display picture: repository-authorized machines with a unique
+        # binding, inside the current machine range and strictly compatible
+        # with the current pending components. When the live probe fails or is
+        # discarded this list still supplies every compatible machine and its
+        # Owner, so a Feishu/Agent Core outage never blanks the notice. It
+        # never carries verified endpoints, so it can only describe machines -
+        # the approval commands above come exclusively from the live-verified
+        # groups.
+        static_display_groups = [
+            group for group in machine_groups if static_in_display_scope(group)
+        ]
+        # Verified groups are filtered by the SAME machine range and component
+        # scope before they can contribute Owners or blocking rows. A machine
+        # outside the current range/scope is never displayed or @-mentioned.
+        verified_display_groups = [
+            group for group in verified_machine_groups
+            if machine_scope(group) and compatible_scope(group)
+        ]
+        verified_aliases = {
+            str(group.get("alias", "") or "").strip()
+            for group in verified_display_groups if isinstance(group, dict)
+        }
+        display_groups = [
+            *verified_display_groups,
+            *(
+                group for group in static_display_groups
+                if str(group.get("alias", "") or "").strip() not in verified_aliases
+            ),
+        ]
+        # _machine_notice_lines with mention_owners=False displays every
+        # machine's Owner names and the verified approval commands; offline
+        # reminders describe blocked machines without @. The single unified
+        # @-mention line below covers BOTH online and offline machines, so an
+        # Owner of a healthy machine is never missed.
+        online_groups = self._machine_groups_with_verified_components(
+            verified_display_groups, verification_components,
+        )
+        online_aliases = {
+            str(group.get("alias", "") or "").strip()
+            for group in online_groups if isinstance(group, dict)
+        }
+        offline_groups = [
+            group for group in display_groups
+            if isinstance(group, dict)
+            and str(group.get("alias", "") or "").strip() not in online_aliases
+        ]
+        offline_reminders = self._offline_owner_reminders(
+            offline_groups, verification_components, repo, pr, test_only,
+        )
+        owner_mentions = self._notice_owner_mentions(
+            display_groups, verification_components, repo, pr, test_only,
+        )
+        offline_owner_summary = ""
+        if owner_mentions:
+            offline_owner_summary = "请 " + "、".join(
+                f"@{owner}" for owner in owner_mentions
+            ) + " 处理上述对应机器。"
         if is_runtime_redeploy:
             next_step = (
                 [
@@ -2914,13 +3238,27 @@ class DeployController:
                 ]
                 if command_lines else [
                     *self._machine_blocking_summary(
-                        verified_machine_groups, verification_components, pr=pr,
+                        display_groups, verification_components, pr=pr,
                     ),
                     "",
                     "如需查询最新进度，执行：",
                     "`/deploy_status`",
                 ]
             )
+            # When verified commands exist, the machines without one are still
+            # listed once as offline reminders. When NO command exists, the
+            # blocking summary above already enumerates every display machine,
+            # so the offline reminder list is skipped to avoid two copies of
+            # the same blocked-machine list.
+            if offline_reminders and command_lines:
+                next_step = [
+                    "以下机器的实时连接未能通过检查，负责人需要先行恢复设备：",
+                    *offline_reminders,
+                    "",
+                    *next_step,
+                ]
+            if offline_owner_summary:
+                next_step.append(offline_owner_summary)
             topic = "runtime-redeploy-request-created"
             message = "\n".join([
                 "镜像与当前批准版本不一致，已经为本轮创建了重新部署申请。",
@@ -2938,13 +3276,27 @@ class DeployController:
                 ]
                 if command_lines else [
                     *self._machine_blocking_summary(
-                        verified_machine_groups, verification_components, pr=pr,
+                        display_groups, verification_components, pr=pr,
                     ),
                     "",
                     "如需查询最新进度，执行：",
                     "`/deploy_status`",
                 ]
             )
+            # When verified commands exist, the machines without one are still
+            # listed once as offline reminders. When NO command exists, the
+            # blocking summary above already enumerates every display machine,
+            # so the offline reminder list is skipped to avoid two copies of
+            # the same blocked-machine list.
+            if offline_reminders and command_lines:
+                next_step = [
+                    "以下机器的实时连接未能通过检查，负责人需要先行恢复设备：",
+                    *offline_reminders,
+                    "",
+                    *next_step,
+                ]
+            if offline_owner_summary:
+                next_step.append(offline_owner_summary)
             topic = "deployment-requested-next-approver"
             message = "\n".join([
                 "部署审批申请已经生效。",
@@ -5542,7 +5894,9 @@ class DeployController:
                         ]
                         remaining_groups_after_adoption = (
                             self._runtime_redeploy_machine_groups(
-                                state, remaining_after_adoption, repo,
+                                state,
+                                self._runtime_redeploy_pending_components(state),
+                                repo,
                             )
                             if state.get("runtime_redeploy") else
                             self._get_machine_groups_for_components(
@@ -5699,7 +6053,9 @@ class DeployController:
                 ]
                 remaining_groups = (
                     self._runtime_redeploy_machine_groups(
-                        state, remaining_components, repo,
+                        state,
+                        self._runtime_redeploy_pending_components(state),
+                        repo,
                     )
                     if state.get("runtime_redeploy") else
                     self._get_machine_groups_for_components(remaining_components, repo)
@@ -5860,7 +6216,9 @@ class DeployController:
                     ]
                     candidate_groups = (
                         self._runtime_redeploy_machine_groups(
-                            state, remaining_components, repo,
+                            state,
+                            self._runtime_redeploy_pending_components(state),
+                            repo,
                         )
                         if state.get("runtime_redeploy") else
                         self._get_machine_groups_for_components(
@@ -6043,7 +6401,11 @@ class DeployController:
                     if c.get("component_id", "") not in deployed_component_ids
                 ]
                 remaining_groups = (
-                    self._runtime_redeploy_machine_groups(state, remaining, repo)
+                    self._runtime_redeploy_machine_groups(
+                        state,
+                        self._runtime_redeploy_pending_components(state),
+                        repo,
+                    )
                     if state.get("runtime_redeploy") else
                     self._get_machine_groups_for_components(remaining, repo)
                 )
@@ -6617,6 +6979,27 @@ class DeployController:
                 )
                 return True
             if type(comment_id) is not int or comment_id <= state.get("last_processed_comment_id", 0):
+                # Already processed. A lost notice POST for the ACTIVE
+                # acceptance command is recovered here. A superseded source
+                # comment cannot be re-bound without fabricating a command, so
+                # it is left to reconcile or the next repeat request. The
+                # recovery result is propagated instead of being treated as
+                # unconditionally handled.
+                request = state.get("acceptance_request", {})
+                command = state.get("command", {})
+                command_comment = (
+                    command.get("comment_id") if isinstance(command, dict) else None
+                )
+                if (isinstance(request, dict)
+                        and request.get("status") == "pending"
+                        and isinstance(command, dict)
+                        and command.get("kind") == "request_acceptance"
+                        and type(command_comment) is int
+                        and command_comment == comment_id):
+                    return await self._ensure_acceptance_notice(
+                        repo, pr_number, state, pr,
+                        reply_comment_id=comment_id,
+                    )
                 return True
             comment = await self.proxy.get_comment(repo, comment_id)
             from .commands import parse_command
@@ -6646,6 +7029,9 @@ class DeployController:
             )
 
             original = copy.deepcopy(state)
+            original_request = (
+                copy.deepcopy(existing) if isinstance(existing, dict) else None
+            )
             if not refresh_pending_request:
                 state["acceptance_request"] = {
                     "head_sha": head,
@@ -6661,6 +7047,73 @@ class DeployController:
                 repo, pr,
             )
 
+            # A repeat request may only take over the active command binding
+            # after (a) any OTHER still-undelivered acceptance reply that holds
+            # the current binding has been restored, and (b) the ORIGINAL
+            # notice is delivered or restored through its real persisted
+            # binding. _post_bound_notice only (re)posts a notice while
+            # state["command"] still points at its source comment, so no
+            # binding is ever fabricated here. A delivered original notice does
+            # NOT require the current command id to equal the original anchor -
+            # that equality was what dead-locked the third and later requests.
+            if refresh_pending_request:
+                request_anchor = (
+                    original_request.get("comment_id")
+                    if isinstance(original_request, dict) else None
+                )
+                if type(request_anchor) is not int or request_anchor <= 0:
+                    return False
+                persisted_command = state.get("command")
+                persisted_comment = (
+                    persisted_command.get("comment_id")
+                    if isinstance(persisted_command, dict) else None
+                )
+                persisted_is_acceptance = bool(
+                    isinstance(persisted_command, dict)
+                    and persisted_command.get("kind") == "request_acceptance"
+                    and type(persisted_comment) is int and persisted_comment > 0
+                )
+                # (a) A later repeat reply may still own the binding without
+                # having delivered its own reply. Restore it first so the
+                # override below never strands an undelivered reply. Its notice
+                # uses the repeat topic because it is not the original anchor.
+                if (persisted_is_acceptance
+                        and persisted_comment != request_anchor):
+                    repeat_delivered = await self._acceptance_notice_delivered(
+                        repo, pr_number, state, pr,
+                        comment_id=persisted_comment,
+                        topic="acceptance-requested-repeat",
+                    )
+                    if not repeat_delivered:
+                        restored_previous = await self._ensure_acceptance_notice(
+                            repo, pr_number, state, pr,
+                            reply_comment_id=persisted_comment,
+                        )
+                        if not restored_previous:
+                            return False
+                # (b) The original notice must be delivered, or restorable
+                # strictly through its real persisted binding (the anchor). If
+                # the binding points elsewhere the original cannot be repaired
+                # without fabricating a command, so fail closed.
+                original_notice_delivered = await self._acceptance_notice_delivered(
+                    repo, pr_number, state, pr,
+                    comment_id=request_anchor,
+                )
+                if not original_notice_delivered:
+                    if not (persisted_is_acceptance
+                            and persisted_comment == request_anchor):
+                        return False
+                    restored = await self._ensure_acceptance_notice(
+                        repo, pr_number, state, pr,
+                        reply_comment_id=request_anchor,
+                    )
+                    if not restored:
+                        # The first notice is still undelivered. Return BEFORE
+                        # any state mutation: do not overwrite the command
+                        # binding, do not mark the repeat comment processed and
+                        # do not advance the watcher cursor, so this comment is
+                        # retried and the original notice is not stranded.
+                        return False
             state["command"] = {
                 "comment_id": comment_id,
                 "kind": "request_acceptance",
@@ -6688,6 +7141,7 @@ class DeployController:
                 pr_author = (pr_user.get("login") or "").strip() if isinstance(pr_user, dict) else ""
                 reviewer_guidance = self._acceptance_reviewer_guidance(
                     repo, pr, reviewers_configured, eligible_reviewers,
+                    mention=False,
                 )
                 if eligible_reviewers:
                     record_test_instruction = "\n".join([
@@ -6748,40 +7202,30 @@ class DeployController:
             except Exception as exc:
                 logger.warning("acceptance label projection %s#%s exception=%s",
                                repo, pr_number, type(exc).__name__)
-            reviewer_notice = self._acceptance_reviewer_guidance(
-                repo, pr, reviewers_configured, eligible_reviewers,
+            # Deliver the idempotent reviewer notice. The original application
+            # is anchored on acceptance_request.comment_id and @-mentions the
+            # reviewers once; a repeat application replies under its own source
+            # comment (new comment_id) with no @. If delivery cannot be
+            # confirmed the pending request stays reconcile-visible and the next
+            # scan repairs the same notice instead of losing it. Propagate the
+            # False so a lost notice is never reported as handled.
+            notice_state = copy.deepcopy(state)
+            notice_state.setdefault("acceptance_request", {
+                "comment_id": comment_id,
+                "head_sha": head,
+                "round_id": round_id,
+                "status": "pending",
+            })
+            notice_target = (
+                state["command"]["comment_id"]
+                if isinstance(state.get("command"), dict)
+                and type(state["command"].get("comment_id")) is int
+                else comment_id
             )
-            stage_lines = comments_mod.stage_next_action_lines(
-                "acceptance-required", repo=repo, pr_number=pr_number,
-                upload_public_base_url=self._upload_public_base_url(),
-                acceptance_reviewers=eligible_reviewers,
-                reviewers_configured=reviewers_configured,
+            return await self._ensure_acceptance_notice(
+                repo, pr_number, notice_state, pr,
+                reply_comment_id=notice_target,
             )
-            # The @-mention notice above already names the reviewers; keep the
-            # actionable commands without repeating the plain-name account line.
-            action_lines = [
-                line for line in stage_lines
-                if not line.startswith("当前可验收账号：")
-            ]
-            await self._post_bound_notice(
-                repo, pr_number, head_sha=head, round_id=round_id,
-                comment_id=comment_id, topic="acceptance-requested",
-                expected_command_kind="request_acceptance",
-                result="accepted",
-                message=self._format_user_reply(
-                    "\n\n".join((
-                        "验收申请已经提交，本轮测试的验收现在开始。",
-                        reviewer_notice,
-                    )),
-                    "\n".join([
-                        *action_lines,
-                        "",
-                        "如需查询最新进度，执行：",
-                        "`/deploy_status`",
-                    ]),
-                ),
-            )
-            return True
         except PolicyError as exc:
             await self._post_error(repo, pr_number, str(exc), comment_id=comment_id)
             return True
@@ -6789,6 +7233,157 @@ class DeployController:
             logger.error("handle_request_acceptance %s#%s: %s",
                          repo, pr_number, type(exc).__name__)
             raise
+
+    async def _ensure_acceptance_notice(
+        self, repo: str, pr_number: int, state: dict | None, pr: dict | None,
+        *, reply_comment_id: int | None = None,
+    ) -> bool:
+        """Deliver/repair the reviewer notice for the pending acceptance request.
+
+        The original notice is anchored on ``acceptance_request.comment_id`` and
+        is idempotent through ``_post_bound_notice``'s repo/PR/HEAD/round/notice
+        marker, so it is delivered exactly once. A repeat ``/request_acceptance``
+        replies under its own new comment_id (so the Watcher can bind and consume
+        that source command) with topic ``acceptance-requested-repeat`` and NO
+        @-mention. Returns False when delivery could not be confirmed; the
+        caller (and ``reconcile_pr``) retries the same idempotent notice.
+        """
+        if not isinstance(state, dict):
+            return False
+        request = state.get("acceptance_request", {})
+        if not (isinstance(request, dict) and request.get("status") == "pending"):
+            return False
+        head = request.get("head_sha", "")
+        round_id = request.get("round_id", "")
+        anchor = request.get("comment_id")
+        if (not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}", head)
+                or not isinstance(round_id, str)
+                or not re.fullmatch(re.escape(head) + r"-[0-9]+", round_id)
+                or type(anchor) is not int or anchor <= 0):
+            return False
+        command = state.get("command", {})
+        command_comment = (
+            command.get("comment_id") if isinstance(command, dict) else None
+        )
+        target = reply_comment_id
+        if type(target) is not int or target <= 0:
+            target = command_comment
+        # The notice may only be bound to the source comment of the ACTIVE
+        # acceptance command; this mirrors (and never relaxes) the identity
+        # check ``_post_bound_notice`` applies before posting.
+        if (not isinstance(command, dict)
+                or command.get("kind") != "request_acceptance"
+                or target != command_comment):
+            # The pending request is not driven by the active acceptance
+            # command; never bind a notice to a superseded acceptance request.
+            return False
+        is_original = target == anchor
+        reviewers_configured, eligible_reviewers = (
+            self._eligible_acceptance_reviewers(repo, pr)
+        )
+        # Only the original notice @-mentions reviewers; a repeat application
+        # must never repeat the @. TEST ONLY limits the @ to the PR author when
+        # that author holds acceptance permission.
+        mention = is_original
+        if is_original and self._is_test_only_pr(pr):
+            pr_user = pr.get("user", {}) if isinstance(pr, dict) else {}
+            pr_author = ((pr_user.get("login") or "").strip()
+                         if isinstance(pr_user, dict) else "")
+            mention = bool(
+                pr_author and isinstance(eligible_reviewers, list)
+                and any(owner.casefold() == pr_author.casefold()
+                        for owner in eligible_reviewers)
+            )
+        reviewer_notice = (
+            self._acceptance_reviewer_guidance(
+                repo, pr, reviewers_configured, eligible_reviewers,
+                mention=mention,
+            )
+            if (mention or is_original or eligible_reviewers) else ""
+        )
+        stage_lines = comments_mod.stage_next_action_lines(
+            "acceptance-required", repo=repo, pr_number=pr_number,
+            upload_public_base_url=self._upload_public_base_url(),
+            acceptance_reviewers=eligible_reviewers,
+            reviewers_configured=reviewers_configured,
+        )
+        # The reviewer notice above already names the reviewers; keep the
+        # actionable commands without repeating the plain-name account line.
+        action_lines = [
+            line for line in stage_lines
+            if not line.startswith("当前可验收账号：")
+        ]
+        lead = (
+            "验收申请已经提交，本轮测试的验收现在开始。"
+            if is_original else
+            "本轮验收申请已经生效，验收流程仍在进行。"
+        )
+        topic = (
+            "acceptance-requested" if is_original
+            else "acceptance-requested-repeat"
+        )
+        return await self._post_bound_notice(
+            repo, pr_number, head_sha=head, round_id=round_id,
+            comment_id=target, topic=topic,
+            expected_command_kind="request_acceptance",
+            result="accepted",
+            message=self._format_user_reply(
+                "\n\n".join((lead, reviewer_notice)),
+                "\n".join([
+                    *action_lines,
+                    "",
+                    "如需查询最新进度，执行：",
+                    "`/deploy_status`",
+                ]),
+            ),
+        )
+
+    async def _acceptance_notice_delivered(
+        self, repo: str, pr_number: int, state: dict | None, pr: dict | None,
+        *, comment_id: int, topic: str = "acceptance-requested",
+    ) -> bool:
+        """Read-only check: has the reviewer notice for this anchor been posted?
+
+        Mirrors the marker identity ``_post_bound_notice`` uses for the given
+        notice topic. It never posts, so a repeat request can decide whether the
+        ORIGINAL (or a still-bound earlier repeat) notice still needs recovery
+        before it overwrites the command binding.
+        """
+        if not isinstance(state, dict):
+            return False
+        if topic not in {"acceptance-requested", "acceptance-requested-repeat"}:
+            return False
+        request = state.get("acceptance_request", {})
+        if not (isinstance(request, dict) and request.get("status") == "pending"):
+            return False
+        head = request.get("head_sha", "")
+        round_id = request.get("round_id", "")
+        if (not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}", head)
+                or not isinstance(round_id, str)
+                or not re.fullmatch(re.escape(head) + r"-[0-9]+", round_id)
+                or type(comment_id) is not int or comment_id <= 0):
+            return False
+        identity = "\0".join((
+            repo, str(pr_number), head, round_id, str(comment_id), topic,
+        ))
+        marker = "<!-- deploy-approval-notice:v1:" + hashlib.sha256(
+            identity.encode("utf-8"),
+        ).hexdigest() + " -->"
+        try:
+            comments = await self.proxy.get_issue_comments(repo, pr_number)
+        except Exception as exc:
+            logger.warning(
+                "acceptance notice readback %s#%s unavailable: %s",
+                repo, pr_number, type(exc).__name__,
+            )
+            return False
+        return any(
+            isinstance(item, dict)
+            and isinstance(item.get("body"), str)
+            and marker in item["body"]
+            and self.proxy.is_bot_comment(item)
+            for item in comments if isinstance(comments, list)
+        )
 
     async def handle_record_test(
         self, repo: str, pr_number: int, comment_id: int,
@@ -9138,6 +9733,17 @@ class DeployController:
                 if isinstance(owner, str) and _LOGIN_RE.fullmatch(owner.strip())
                 and not owner.strip().casefold().endswith("[bot]")
             }, key=str.casefold)
+            # Static binding uniqueness: exactly one Policy alias and no
+            # address shared with another machine. Feishu ambiguity is NOT
+            # part of this check, so a Feishu outage keeps a statically
+            # unique machine visible while commands stay live-gated.
+            unique_binding = bool(
+                policy_configured and len(policy_matches) == 1
+                and not any(
+                    len(policy_aliases_by_ip.get(ip, [])) > 1
+                    for ip in (confirmed_endpoint_set or set())
+                )
+            )
 
             # Agent Core checks run later for the individually compatible
             # components after identity and owner preconditions pass.
@@ -9298,6 +9904,16 @@ class DeployController:
                 "repository_scope_authorized": bool(
                     policy_configured and policy_matches
                 ),
+                # Display/notification eligibility: repository static
+                # authorization plus a unique machine binding. It deliberately
+                # excludes the real-time Feishu identity and endpoint probe so
+                # an outage never hides compatible machines or their Owners.
+                # Owners are read separately, so a machine without a
+                # configured Owner stays visible with its blocker but is never
+                # @-mentioned.
+                "static_eligible": bool(
+                    policy_configured and policy_matches and unique_binding
+                ),
                 "requested_component_ids": list(requested_component_ids),
                 "agent_core_request_attempted": False,
                 "identity_confirmed": repo_authorized and identity_matches,
@@ -9348,6 +9964,18 @@ class DeployController:
             for item in state.get("components", []) if isinstance(item, dict)
             and isinstance(item.get("component_id"), str)
         }
+        # The caller's pending scope is authoritative. A redeploy round may
+        # never widen it back to every component the historical binding
+        # recorded, so intersect the binding component ids with the passed-in
+        # components (and the known component snapshot).
+        scope_ids = {
+            item.get("component_id") for item in components
+            if isinstance(item, dict)
+            and isinstance(item.get("component_id"), str)
+            and item.get("component_id")
+        } if isinstance(components, list) else set()
+        if not scope_ids:
+            return []
         ids_by_alias: dict[str, set[str]] = {}
         for binding in bindings:
             if not isinstance(binding, dict):
@@ -9359,17 +9987,80 @@ class DeployController:
             ids_by_alias.setdefault(alias, set()).update(
                 component_id for component_id in binding.get("component_ids", [])
                 if isinstance(component_id, str) and component_id in component_map
+                and component_id in scope_ids
             )
-        component_ids = set().union(*ids_by_alias.values()) if ids_by_alias else set()
-        components = [component_map[item] for item in component_ids]
+        ids_by_alias = {
+            alias: drift_ids for alias, drift_ids in ids_by_alias.items() if drift_ids
+        }
+        if not ids_by_alias:
+            return []
+        scoped_ids = set().union(*ids_by_alias.values())
+        components = [component_map[item] for item in sorted(scoped_ids)]
         candidates = self._get_machine_groups_for_components(components, repo)
         blocked_historical_ips = self._historical_ips_not_bound_to_current_identity(
             state, repo,
         )
+
+        def own_scope(values, drift_ids: set[str]) -> list[str]:
+            return sorted({
+                value for value in values
+                if isinstance(value, str) and value in drift_ids
+            }) if isinstance(values, (list, tuple, set)) else []
+
         result = []
         for alias, drift_ids in ids_by_alias.items():
-            if not drift_ids:
+            candidate = next(
+                (group for group in candidates
+                 if isinstance(group, dict) and group.get("alias") == alias),
+                None,
+            )
+            if candidate is None:
                 continue
+            # Static compatibility with the bound components is the admission
+            # gate; a machine outside the binding scope never appears. The
+            # candidate was diagnosed against the UNION of every machine's
+            # bound components, so each field must be re-limited to this
+            # machine's OWN binding before it can be displayed or executed.
+            compatible_ids = {
+                value for value in candidate.get("compatible_component_ids", [])
+                if isinstance(value, str)
+            } if isinstance(candidate.get("compatible_component_ids", []), (list, tuple, set)) else set()
+            own_compatible_ids = sorted(drift_ids.intersection(compatible_ids))
+            if not own_compatible_ids:
+                continue
+            scoped_candidate = {
+                **candidate,
+                "compatible_component_ids": own_compatible_ids,
+                "target_component_ids": own_scope(
+                    candidate.get("target_component_ids"), drift_ids,
+                ),
+                "variant_component_ids": own_scope(
+                    candidate.get("variant_component_ids"), drift_ids,
+                ),
+                "driver_path_component_ids": own_scope(
+                    candidate.get("driver_path_component_ids"), drift_ids,
+                ),
+                "requested_component_ids": own_scope(
+                    candidate.get("requested_component_ids"), drift_ids,
+                ),
+                # Any already-verified endpoint carried by the candidate is
+                # re-limited to this machine's own binding too.
+                "verified_endpoints": [
+                    {
+                        **endpoint,
+                        "component_ids": sorted(
+                            drift_ids.intersection(
+                                set(endpoint.get("component_ids", [])),
+                            ),
+                        ),
+                    }
+                    for endpoint in candidate.get("verified_endpoints", [])
+                    if isinstance(endpoint, dict)
+                    and drift_ids.intersection(
+                        set(endpoint.get("component_ids", [])),
+                    )
+                ] if isinstance(candidate.get("verified_endpoints"), list) else [],
+            }
             current_machine = None
             try:
                 current_machine = self.policy.get_machine(alias, repo=repo)
@@ -9388,18 +10079,38 @@ class DeployController:
                                 if item.get("component_id") in drift_ids],
                 )
             ] if current_machine is not None else []
-            match = next((group for group in candidates
-                          if endpoint_ips and group.get("alias") == alias
-                          and group.get("repo_authorized") is True
-                          and group.get("identity_confirmed") is True
-                          and group.get("approval_available") is True
-                          and drift_ids.issubset(set(group.get("component_ids", [])))),
-                         None)
-            if match is not None:
+            approvable = bool(
+                endpoint_ips
+                and scoped_candidate.get("repo_authorized") is True
+                and scoped_candidate.get("identity_confirmed") is True
+                and scoped_candidate.get("approval_available") is True
+                # Strict per-machine static scope: this machine must be
+                # compatible with EVERY component of its OWN binding (the
+                # candidate was diagnosed against the union, and per-component
+                # compatibility is independent, so this is exactly the own
+                # binding intersection), not merely one of the union's ids.
+                and drift_ids.issubset(compatible_ids)
+            )
+            if approvable:
                 result.append({
-                    **match, "component_ids": sorted(drift_ids),
+                    **scoped_candidate,
+                    "component_ids": sorted(drift_ids),
                     "required_component_ids": sorted(drift_ids),
                     "verification_endpoints": endpoint_ips,
+                })
+            else:
+                # Keep an offline / unconfirmed bound machine visible with its
+                # real Owner and blocking reason, but without any approval
+                # capability: no verified endpoints, no command selector.
+                result.append({
+                    **scoped_candidate,
+                    "component_ids": [],
+                    "required_component_ids": sorted(drift_ids),
+                    "verification_endpoints": [],
+                    "verified_endpoints": [],
+                    "approval_available": False,
+                    "command_selector": "",
+                    "ip_command_safe": False,
                 })
         return result
 
@@ -9974,6 +10685,7 @@ class DeployController:
         self, markdown: str, checks: list[dict], components: list[dict],
         repo: str, lifecycle_status: str, pr_data: dict | None,
         verified_machine_groups: list[dict] | None = None,
+        pending_component_ids: set[str] | None = None,
     ) -> str:
         test_only = pr_data is None or self._is_test_only_pr(pr_data)
         if pr_data is None:
@@ -10098,6 +10810,15 @@ class DeployController:
             check_ip = self._canonical_primary_ipv4(item.get("ip", ""))
             current_machine = next((machine for machine in policy_machines
                                     if getattr(machine, "alias", None) == alias), None)
+            # Resolve repository authorization for THIS alias. Reusing the loop
+            # variable left the last machine's result on every row, so one
+            # authorized machine could mark a different, unbound machine as
+            # authorized.
+            machine_repository_authorized = (
+                repository_authorized
+                and sum(getattr(machine, "alias", None) == alias
+                        for machine in policy_machines) == 1
+            )
             endpoint_current = bool(
                 machine_identity_confirmed and current_machine is not None
                 and check_ip in {
@@ -10143,6 +10864,7 @@ class DeployController:
             machine_inventory=self._physical_machine_inventory(),
             test_only=test_only,
             approval_machine_scope=self._approval_machine_scope_alias(),
+            pending_component_ids=pending_component_ids,
         )
         unverified_aliases = {
             alias for alias, values in identities.items() if not values[2]
@@ -11370,6 +12092,7 @@ class DeployController:
         display_status: str = "deploy-requested", test_only: bool = True, **kwargs,
     ) -> str:
         renderer = comments_mod.deploy_requested
+        explicit_pending_ids = kwargs.pop("pending_component_ids", None)
         command_groups: list[dict] = []
         suppress_approval_commands = bool(
             kwargs.pop("_suppress_approval_commands", False)
@@ -11459,6 +12182,60 @@ class DeployController:
             parameters = {}
         render_kwargs = dict(kwargs)
         render_kwargs.setdefault("direct_approved", direct_approved)
+        # The renderers must always scope approval commands to the real
+        # pending component set, never fall back to every component. An
+        # explicit redeploy scope wins; otherwise derive it from the bound
+        # state (deployment-subtracted for ordinary rounds, binding scope for
+        # runtime redeploy). An empty set stays empty and renders no command.
+        if explicit_pending_ids is not None:
+            pending_ids = {
+                value for value in explicit_pending_ids
+                if isinstance(value, str) and value
+            } if isinstance(
+                explicit_pending_ids, (list, tuple, set, frozenset)
+            ) else set()
+        elif isinstance(machine_projection_state, dict):
+            # The render state already passed its own HEAD/round guard, so its
+            # own head_sha is the binding: a redeploy scope stays limited to the
+            # original machine/component bindings, other rounds subtract what
+            # has already been deployed.
+            state_components = machine_projection_state.get("components", [])
+            if not isinstance(state_components, list):
+                state_components = []
+            state_head = machine_projection_state.get("head_sha")
+            if (machine_projection_state.get("runtime_redeploy")
+                    and isinstance(state_head, str)
+                    and re.fullmatch(r"[0-9a-f]{40}", state_head)):
+                pending_ids = self._runtime_redeploy_pending_ids(
+                    machine_projection_state,
+                )
+            else:
+                deployed_ids = _component_id_set(
+                    machine_projection_state.get("deployments", []),
+                )
+                pending_ids = {
+                    component.get("component_id")
+                    for component in state_components
+                    if isinstance(component, dict)
+                    and isinstance(component.get("component_id"), str)
+                    and component.get("component_id") not in deployed_ids
+                }
+        else:
+            component_ids = {
+                item.get("component_id") for item in components or []
+                if isinstance(item, dict)
+                and isinstance(item.get("component_id"), str)
+                and item.get("component_id")
+            }
+            deployed_ids = {
+                component_id
+                for deployment in kwargs.get("deployments") or []
+                if isinstance(deployment, dict) and deployment.get("phase") == "deployed"
+                for component_id in deployment.get("component_ids", [])
+                if isinstance(component_id, str)
+            }
+            pending_ids = component_ids - deployed_ids
+        render_kwargs["pending_component_ids"] = pending_ids
         approval_machine_scope = self._approval_machine_scope_alias()
         if approval_machine_scope is not None:
             render_kwargs["approval_machine_scope"] = approval_machine_scope
@@ -11902,6 +12679,7 @@ class DeployController:
             components=remaining,
             approval_machine_scope=self._approval_machine_scope_alias(),
             direct_approved=not self._deployment_request_was_submitted(state),
+            pending_component_ids=_pending_component_id_set(remaining),
         )
         markdown = self._require_explicit_ip_for_multiple_full_machines(
             markdown, machine_groups, remaining,
@@ -13758,6 +14536,24 @@ class DeployController:
         repaired by ``_render_lifecycle_markdown``.
         """
         runtime_checks = state.get("runtime_checks", [])
+        # The blocking/unavailability display is scoped to the CURRENT pending
+        # components. Redeploy rounds keep the previous deployment rows, so
+        # ``components - deployed`` would be empty; use the binding scope.
+        # An ordinary round must pass its real pending scope (components minus
+        # deployed) instead of ``None``: comments.py treats ``None`` as "every
+        # component" and would widen the blocking display back to all of them.
+        if isinstance(state, dict) and state.get("runtime_redeploy"):
+            runtime_pending_ids = self._runtime_redeploy_pending_ids(state)
+        elif isinstance(state, dict) and isinstance(state.get("components"), list) \
+                and state.get("components"):
+            runtime_pending_ids = (
+                _pending_component_id_set(state.get("components", []))
+                - _component_id_set(state.get("deployments", []))
+            )
+        else:
+            # No component snapshot to scope by: keep the historical
+            # "all components" fallback rather than suppressing everything.
+            runtime_pending_ids = None
         display_pr = None
         if isinstance(runtime_checks, list) and runtime_checks:
             try:
@@ -13817,6 +14613,7 @@ class DeployController:
                     runtime_checks if isinstance(runtime_checks, list) else [],
                     state.get("components", []), repo, state.get("status", ""), display_pr,
                     verified_machine_groups,
+                    pending_component_ids=runtime_pending_ids,
                 )
                 before_bounds = comments_mod._next_action_body_bounds(source_visible)
                 outside_changed = True
@@ -13888,6 +14685,7 @@ class DeployController:
             runtime_checks if isinstance(runtime_checks, list) else [],
             state.get("components", []), repo, state.get("status", ""), display_pr,
             verified_machine_groups,
+            pending_component_ids=runtime_pending_ids,
         )
         archive_source = None
         projection_state_expected = copy.deepcopy(state) if evidence_projection_only else None
@@ -15416,10 +16214,10 @@ class DeployController:
                 state, verification_components, repo,
             )
         else:
-            verification_components = (
-                components if state.get("status") == "deploy-ready"
-                else remaining_components
-            )
+            # Machine diagnosis always starts from the pending scope: a
+            # machine that only fits already-deployed components must not be
+            # rendered again as if it were a fresh approval candidate.
+            verification_components = remaining_components
             machine_groups = self._get_machine_groups_for_components(
                 verification_components, repo,
             )
@@ -15484,6 +16282,7 @@ class DeployController:
                 components=components,
                 approval_machine_scope=self._approval_machine_scope_alias(),
                 direct_approved=not self._deployment_request_was_submitted(state),
+                pending_component_ids=_pending_component_id_set(verification_components),
             )
         else:
             markdown = await self._deploy_requested_markdown(
@@ -15496,6 +16295,7 @@ class DeployController:
                 _machine_groups_verified=True,
                 _mention_owners=False,
                 _runtime_machine_groups=full_verified_groups,
+                pending_component_ids=_pending_component_id_set(verification_components),
             )
 
         machine_projection = []
@@ -17907,7 +18707,7 @@ class DeployController:
         try:
             machine_groups = (
                 self._runtime_redeploy_machine_groups(
-                    state, list(components), repo,
+                    state, list(reply_components), repo,
                 )
                 if status == "deploy-requested" and state.get("runtime_redeploy")
                 else self._get_machine_groups_for_components(
@@ -18394,18 +19194,38 @@ class DeployController:
         except Exception:
             pass
 
+        # The CURRENT pending scope is computed once and shared by the
+        # historical, live and static fallback paths below.  Ordinary rounds
+        # subtract deployed components; runtime redeploy rounds use the
+        # original machine/component bindings instead.
+        components = state.get("components", []) if isinstance(state, dict) else []
+        if not isinstance(components, list):
+            components = []
+        pr_head = (
+            (pr.get("head") or {}).get("sha", "")
+            if isinstance(pr, dict) and isinstance(pr.get("head"), dict)
+            else ""
+        )
+        state_head_bound = bool(
+            isinstance(state, dict) and pr_head
+            and re.fullmatch(r"[0-9a-f]{40}", pr_head)
+            and state.get("head_sha") == pr_head
+        )
+        pending_components = (
+            self._reply_pending_components_for(state, pr)
+            if state_head_bound else []
+        )
         historical_machine_details: list[str] = []
         if machine_snapshot_historical:
-            components = state.get("components", []) if isinstance(state, dict) else []
             for group in machine_groups if isinstance(machine_groups, list) else []:
                 if (not isinstance(group, dict)
                         or group.get("repo_authorized") is not True
                         or group.get("identity_confirmed") is not True):
                     continue
                 requested_ids = {
-                    item.get("component_id") for item in components
+                    item.get("component_id") for item in pending_components
                     if isinstance(item, dict) and isinstance(item.get("component_id"), str)
-                } if isinstance(components, list) else set()
+                }
                 compatible_ids = {
                     item for item in group.get("compatible_component_ids", [])
                     if isinstance(item, str)
@@ -18416,7 +19236,7 @@ class DeployController:
                     continue
                 if group.get("approval_available") is True:
                     component_label = self._component_summary_labels(
-                        sorted(compatible_ids), components,
+                        sorted(compatible_ids), pending_components,
                     )
                     owners = self._runtime_transition_owner_labels(
                         group.get("owners", [])
@@ -18441,7 +19261,7 @@ class DeployController:
                     )
                 else:
                     group_details = self._machine_blocking_summary(
-                        [group], components if isinstance(components, list) else [], pr=pr,
+                        [group], pending_components, pr=pr,
                     )
                     for line in group_details[1:]:
                         if "检查地址" in line:
@@ -18481,18 +19301,32 @@ class DeployController:
                         "上次机器检查结果（历史信息，当前连接状态尚未确认）：",
                         *historical_machine_details,
                     ])
-                elif isinstance(machine_groups, list) and machine_groups:
-                    components = (
-                        state.get("components", []) if isinstance(state, dict) else []
+                elif machine_groups is None or not machine_groups:
+                    # Real-time machine results are unavailable (cache
+                    # expired, Feishu down, or the probe budget exceeded);
+                    # show static-compatible candidates built from the
+                    # shared CURRENT pending components instead of dropping
+                    # the machine picture entirely. Runtime redeploy rounds
+                    # stay bound to the original machines.
+                    static_candidates = self._static_candidate_groups_for_reply(
+                        state, pr, pending_components, repo,
                     )
-                    lines.extend(self._machine_blocking_summary(
-                        machine_groups,
-                        components if isinstance(components, list) else [], pr=pr,
-                    ))
-                elif not isinstance(policy_status, dict):
-                    lines.append("当前暂时无法确认机器授权和连接状态，不能执行机器审批。")
+                    if static_candidates:
+                        lines.extend(self._machine_blocking_summary(
+                            static_candidates, pending_components, pr=pr,
+                        ))
+                    elif state_head_bound:
+                        lines.append("当前连接状态尚未确认；按本轮待部署组件检查后没有找到可执行审批的兼容机器。")
+                    else:
+                        lines.append("当前连接状态尚未确认；没有找到可执行审批的兼容机器。")
                 else:
-                    lines.append("当前没有通过检查并可执行审批的兼容机器。")
+                    # Runtime redeploy rounds never expand beyond the original
+                    # machine/component bindings; the static candidate set is
+                    # built from the shared pending scope.
+                    lines.extend(self._machine_blocking_summary(
+                        machine_groups, pending_components, pr=pr,
+                    ))
+            if review_evidence_valid:
                 lines.extend([
                     "申请部署是可选步骤，不是审批前置条件；如需申请，由 PR 作者执行：",
                     "`/request_deploy`",
@@ -18521,19 +19355,29 @@ class DeployController:
                     "上次机器检查结果（历史信息，当前连接状态尚未确认）："
                     + "\n" + "\n".join(historical_machine_details)
                 )
-            elif isinstance(machine_groups, list) and machine_groups:
-                components = (
-                    state.get("components", []) if isinstance(state, dict) else []
+            elif machine_groups is None or not machine_groups:
+                # Real-time machine results are unavailable; show static
+                # candidates built from the shared CURRENT pending components
+                # (runtime_redeploy binding scope) instead of a generic
+                # error, without fabricating offline reasons or IPs.
+                static_candidates = self._static_candidate_groups_for_reply(
+                    state, pr, pending_components, repo,
                 )
-                blocker = "\n".join(self._machine_blocking_summary(
-                    machine_groups,
-                    components if isinstance(components, list) else [], pr=pr,
-                ))
-            elif not isinstance(policy_status, dict):
-                blocker = "当前暂时无法确认机器授权和连接状态。"
+                if static_candidates:
+                    blocker = "\n".join(self._machine_blocking_summary(
+                        static_candidates, pending_components, pr=pr,
+                    ))
+                elif state_head_bound:
+                    blocker = "当前连接状态尚未确认；按本轮待部署组件检查后没有找到可执行审批的兼容机器。"
+                else:
+                    blocker = "当前连接状态尚未确认；没有找到可执行审批的兼容机器。"
             else:
-                blocker = "当前没有通过检查并可执行审批的兼容机器。"
+                blocker = "\n".join(self._machine_blocking_summary(
+                    machine_groups, pending_components, pr=pr,
+                ))
             if review_evidence_valid:
+                if not isinstance(policy_status, dict):
+                    blocker = "当前暂时无法确认机器授权和连接状态，不能执行审批。"
                 next_step = "\n".join([
                     f"部署申请已经提交，{blocker}不要重复申请。",
                     "如需查询最新进度，执行：",
@@ -18858,6 +19702,45 @@ class DeployController:
          "机器地址存在冲突，暂时无法安全审批。"),
     )
 
+    # Per-endpoint blocker wording. Shared by the machine diagnostic summary
+    # and single-machine offline reminders so both describe the same reason.
+    _MACHINE_ENDPOINT_DIAGNOSTIC_REASONS = {
+        "network_failed": "设备网络暂时不可达，Agent Core 连接超时；当前不能审批。",
+        "unavailable": "设备当前无法连接，运行状态尚未读取；当前不能审批。",
+        "authentication_failed": "设备鉴权失败，当前不能审批。",
+        "credential_missing": "设备访问凭证未配置，当前不能审批。",
+        "runtime_incompatible": "Agent Core 未确认本次组件兼容，当前不能审批。",
+        "unknown": "设备运行状态尚未确认，当前不能审批。",
+        "not_checked": "当前检查时间内未能确认设备状态，暂时不能审批。",
+        "incompatible": "设备身份或组件兼容性未通过当前校验，当前不能审批。",
+    }
+
+    def _machine_diagnostic_detail(self, group: dict) -> str:
+        """Real blocker for one machine: endpoint status first, then static reason."""
+        if not isinstance(group, dict):
+            return "当前没有通过验证的审批地址。"
+        statuses = {
+            str(item.get("status", "")).strip().casefold()
+            for item in group.get("endpoint_diagnostics", [])
+            if isinstance(item, dict)
+        }
+        for status in (
+            "network_failed", "unavailable", "authentication_failed",
+            "credential_missing", "runtime_incompatible", "unknown",
+            "not_checked", "incompatible",
+        ):
+            if status in statuses:
+                return self._MACHINE_ENDPOINT_DIAGNOSTIC_REASONS[status]
+        reasons = {
+            str(value or "").strip().upper()
+            for value in group.get("blocking_reasons", [])
+            if isinstance(value, str)
+        }
+        for reason, guidance in self._MACHINE_BLOCKING_GUIDANCE:
+            if reason in reasons:
+                return guidance
+        return "当前没有通过验证的审批地址。"
+
     def _machine_blocking_summary(
         self, groups: list[dict], components: list[dict] | None = None,
         *, pr: dict | None = None,
@@ -18876,16 +19759,7 @@ class DeployController:
             user = pr.get("user", {}) if isinstance(pr, dict) else {}
             test_author = str(user.get("login", "") or "").strip() \
                 if isinstance(user, dict) else ""
-        diagnostic_reasons = {
-            "network_failed": "设备网络暂时不可达，Agent Core 连接超时；当前不能审批。",
-            "unavailable": "设备当前无法连接，运行状态尚未读取；当前不能审批。",
-            "authentication_failed": "设备鉴权失败，当前不能审批。",
-            "credential_missing": "设备访问凭证未配置，当前不能审批。",
-            "runtime_incompatible": "Agent Core 未确认本次组件兼容，当前不能审批。",
-            "unknown": "设备运行状态尚未确认，当前不能审批。",
-            "not_checked": "当前检查时间内未能确认设备状态，暂时不能审批。",
-            "incompatible": "设备身份或组件兼容性未通过当前校验，当前不能审批。",
-        }
+        diagnostic_reasons = self._MACHINE_ENDPOINT_DIAGNOSTIC_REASONS
         for group in groups:
             if not isinstance(group, dict):
                 continue
@@ -18946,6 +19820,7 @@ class DeployController:
                 for item in group.get("endpoint_diagnostics", [])
                 if isinstance(item, dict)
             }
+            diagnostic_lines: set[str] = set()
             detail = next((diagnostic_reasons[status]
                            for status in (
                                "network_failed", "unavailable", "authentication_failed",
@@ -18962,15 +19837,11 @@ class DeployController:
             if owners:
                 fields.append(f"负责人：{'、'.join(owners)}")
             per_machine.append(f"- {'；'.join(fields)}：{detail}")
+            # Only genuine connectivity blockers ask for a device check; Feishu,
+            # authentication, identity and policy blockers keep their own reason.
             if (test_author and test_author in owners
                     and statuses.intersection({"network_failed", "unavailable"})):
                 per_machine.append(f"  - 请测试作者 `{test_author}` 检查设备连接。")
-            elif owners and statuses.intersection({"network_failed", "unavailable"}):
-                per_machine.append(
-                    f"  - 请机器负责人 `{owners[0]}` 检查设备连接。"
-                )
-
-            diagnostic_lines: set[str] = set()
             for diagnostic in group.get("endpoint_diagnostics", []):
                 if not isinstance(diagnostic, dict):
                     continue
@@ -19030,6 +19901,7 @@ class DeployController:
     ) -> list[str]:
         lines: list[str] = []
         seen_endpoint_commands: set[tuple[str, str, tuple[str, ...]]] = set()
+        mentioned_owners: set[str] = set()
         verified_groups = (
             groups if groups_verified and isinstance(groups, list) else
             await self._machine_groups_verify_endpoints_for_guidance(
@@ -19075,6 +19947,7 @@ class DeployController:
             ]
             if not verified_endpoints:
                 continue
+            requester_note = ""
             configured_owners = getattr(current_machine, "owners", [])
             owners = configured_owners if isinstance(
                 configured_owners, (list, tuple, set),
@@ -19084,30 +19957,48 @@ class DeployController:
                 if isinstance(owner, str) and _LOGIN_RE.fullmatch(owner.strip())
                 and not owner.strip().casefold().endswith("[bot]")
             }, key=str.casefold)
-            if test_only:
-                pr_user = pr.get("user", {}) if isinstance(pr, dict) else {}
-                pr_author = (str(pr_user.get("login", "") or "").strip()
-                             if isinstance(pr_user, dict) else "")
-                valid_owners = [owner for owner in valid_owners
-                                if pr_author and owner.casefold() == pr_author.casefold()]
             can_mention_owners = (
                 mention_owners
-                and (not test_only or bool(valid_owners))
                 and group.get("repo_authorized") is True
                 and group.get("approval_available") is True
                 and bool(group.get("component_ids"))
             )
+            if test_only:
+                # TEST ONLY may actively @ only the PR author, and only
+                # when that author is a configured Owner of this machine.
+                # An empty author or an author outside the current machine's
+                # authorization list is never allowed to @ anyone.
+                pr_user = pr.get("user", {}) if isinstance(pr, dict) else {}
+                pr_author = (str(pr_user.get("login", "") or "").strip()
+                             if isinstance(pr_user, dict) else "")
+                if not pr_author:
+                    can_mention_owners = False
+                else:
+                    can_mention_owners = can_mention_owners and any(
+                        owner.casefold() == pr_author.casefold()
+                        for owner in valid_owners
+                    )
+                    valid_owners = [
+                        owner for owner in valid_owners
+                        if owner.casefold() == pr_author.casefold()
+                    ]
             # Owner reminders belong only to a fresh /request_deploy notice.
             # deploy-ready keeps the machine commands; deploy-requested adds
             # exact @mentions of the configured machine Owners.
-            if can_mention_owners and valid_owners:
-                requester_note = "，请 " + " ".join(
-                    f"@{owner}" for owner in valid_owners
-                ) + " 审批"
-            elif valid_owners:
+            if can_mention_owners:
+                visible_owners = [owner for owner in valid_owners
+                                  if owner.casefold() not in mentioned_owners]
+                if visible_owners:
+                    mentioned_owners.update(
+                        owner.casefold() for owner in visible_owners
+                    )
+                    requester_note = "，请 " + " ".join(
+                        f"@{owner}" for owner in visible_owners
+                    ) + " 审批"
+            # When every applicable owner was already cited by another
+            # machine, still display the owner names without repeating @.
+            if not requester_note and valid_owners:
                 requester_note = f"（机器负责人：{' '.join(valid_owners)}）"
-            else:
-                requester_note = ""
             for endpoint in verified_endpoints:
                 endpoint_ip = self._canonical_primary_ipv4(endpoint.get("ip", ""))
                 endpoint_ids = sorted(required_ids.intersection(
@@ -19885,12 +20776,21 @@ class DeployController:
                     )
 
                 cache_status = lifecycle_status
-                cache_components = list(components) if lifecycle_status == "deploy-ready" else list(remaining)
+                # Machine hints must always derive from the pending component
+                # set, never from already-deployed components: a machine that
+                # only fits components which were just deployed must never be
+                # listed again, and the hint pool must never grow to every
+                # policy-authorized machine.
+                cache_components = list(remaining)
                 try:
                     groups_to_verify = (
-                        self._runtime_redeploy_machine_groups(state, cache_components, repo)
+                        self._runtime_redeploy_machine_groups(
+                            state,
+                            self._runtime_redeploy_pending_components(state),
+                            repo,
+                        )
                         if lifecycle_status == "deploy-requested" and state.get("runtime_redeploy") else
-                        self._get_machine_groups_for_components(cache_components, repo)
+                        self._get_machine_groups_for_components(remaining, repo)
                     )
                 except Exception:
                     return machine_unavailable_guidance(
@@ -19928,6 +20828,11 @@ class DeployController:
                             verified_guidance_groups = projected
                             machine_cache_key = cache_validation_keys[-1]
                             cache_status = str(machine_cache_key[4])
+                            # The projection cache key was built from the
+                            # state's full component set; align the cached
+                            # component set here so the projection reuse
+                            # path validates against the same key it was
+                            # stored under.
                             cache_components = list(components)
                             reused_projection_cache = True
                     if not reused_projection_cache:
@@ -20635,7 +21540,9 @@ class DeployController:
         try:
             machine_groups = (
                 self._runtime_redeploy_machine_groups(
-                    blocked_state, remaining, repo,
+                    blocked_state,
+                    self._runtime_redeploy_pending_components(blocked_state),
+                    repo,
                 )
                 if blocked_state.get("runtime_redeploy") else
                 self._get_machine_groups_for_components(remaining, repo)
@@ -21023,6 +21930,88 @@ class DeployController:
             for component_id in item.get("component_ids", [])
             if isinstance(component_id, str)
         }
+
+    def _runtime_redeploy_pending_components(self, state: dict) -> list[dict]:
+        """Component snapshots for the current redeploy binding scope.
+
+        Redeploy rounds keep the previous round's deployment rows, so
+        ``components - deployed`` is empty even though the drifted components
+        still need approval. Callers that render a redeploy round must pass
+        this binding-scoped list instead of the deployment subtraction.
+        """
+        components = state.get("components", []) if isinstance(state, dict) else []
+        if not isinstance(components, list):
+            return []
+        pending_ids = self._runtime_redeploy_pending_ids(state)
+        return [
+            component for component in components
+            if isinstance(component, dict)
+            and component.get("component_id") in pending_ids
+        ]
+
+    def _reply_pending_components_for(
+        self, state: dict | None, pr: dict | None = None,
+    ) -> list[dict]:
+        """The CURRENT pending component set shared by every reply path.
+
+        Historical snapshots, real-time results and the static fallback all
+        derive from the same scope: full deployment-subtraction for ordinary
+        rounds, runtime_redeploy binding scope for redeploy rounds.
+        """
+        components = state.get("components", []) if isinstance(state, dict) else []
+        if not isinstance(components, list):
+            return []
+        if self._is_runtime_redeploy_in_state(state, pr):
+            pending_ids = self._runtime_redeploy_pending_ids(state)
+            return [
+                component for component in components
+                if isinstance(component, dict)
+                and component.get("component_id") in pending_ids
+            ]
+        deployed_ids = _component_id_set(state.get("deployments", []))
+        return [
+            component for component in components
+            if isinstance(component, dict)
+            and component.get("component_id") not in deployed_ids
+        ]
+
+    def _is_runtime_redeploy_in_state(self, state: dict | None, pr: dict | None = None) -> bool:
+        """True when a redeploy round is in scope; also validates the bound HEAD."""
+        if not isinstance(state, dict):
+            return False
+        if not state.get("runtime_redeploy"):
+            return False
+        pr_head = ""
+        if isinstance(pr, dict):
+            head_data = pr.get("head")
+            pr_head = head_data.get("sha", "") if isinstance(head_data, dict) else ""
+        return bool(pr_head) and re.fullmatch(r"[0-9a-f]{40}", pr_head) and state.get("head_sha") == pr_head
+
+    def _static_candidate_groups_for_reply(
+        self, state: dict | None, pr: dict | None, pending_components: list[dict],
+        repo: str,
+    ) -> list[dict]:
+        """Static-compatible candidate machines for the CURRENT pending scope.
+
+        A runtime redeploy round is bound to the ORIGINAL machine/component
+        relationships, so it is diagnosed only through
+        ``_runtime_redeploy_machine_groups`` and can never expand to another
+        machine.  Ordinary rounds diagnose every repository-authorized machine.
+        """
+        if not pending_components:
+            return []
+        try:
+            if self._is_runtime_redeploy_in_state(state, pr):
+                candidates = self._runtime_redeploy_machine_groups(
+                    state, pending_components, repo,
+                )
+            else:
+                candidates = self._get_machine_groups_for_components(
+                    pending_components, repo,
+                )
+        except Exception:
+            return []
+        return self._verified_groups_for_components(candidates, pending_components)
 
     def _record_redeployed_runtime_matches(
         self, state: dict, machine, deployed_rows: list[dict], health: list[dict],
@@ -22817,14 +23806,30 @@ class DeployController:
             if state.get("status") == "testing":
                 if not defer_machine_projection:
                     await self.refresh_machine_projection(repo, pr_number)
+                acceptance = state.get("acceptance_request")
+                pending_acceptance = (
+                    isinstance(acceptance, dict)
+                    and acceptance.get("status") == "pending"
+                    and acceptance.get("head_sha") == state.get("head_sha")
+                    and acceptance.get("round_id") == round_id_for_state(state)
+                )
+                if pending_acceptance:
+                    # The acceptance notice is command-bound and POSTed after
+                    # the lifecycle write. If that POST was lost, the Watcher
+                    # will not replay the completed command, so reconcile is the
+                    # only place that can recover it. The call is idempotent: a
+                    # delivered notice is a no-op, and a missing one is re-sent
+                    # against the same HEAD/round/comment binding.
+                    try:
+                        await self._ensure_acceptance_notice(
+                            repo, pr_number, state, pr_data,
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "acceptance notice recovery %s#%s exception=%s",
+                            repo, pr_number, type(exc).__name__,
+                        )
                 try:
-                    acceptance = state.get("acceptance_request")
-                    pending_acceptance = (
-                        isinstance(acceptance, dict)
-                        and acceptance.get("status") == "pending"
-                        and acceptance.get("head_sha") == state.get("head_sha")
-                        and acceptance.get("round_id") == round_id_for_state(state)
-                    )
                     await self.proxy.project_status_label(
                         repo, pr_number,
                         "acceptance-required" if pending_acceptance else "testing",
@@ -23077,6 +24082,7 @@ class DeployController:
                         components=components,
                         approval_machine_scope=self._approval_machine_scope_alias(),
                         direct_approved=not self._deployment_request_was_submitted(state),
+                        pending_component_ids=_pending_component_id_set(components),
                     )
                 if state_was_none:
                     event = {
@@ -23688,7 +24694,9 @@ class DeployController:
             ]
             remaining_groups = (
                 self._runtime_redeploy_machine_groups(
-                    refreshed, remaining_components, repo,
+                    refreshed,
+                    self._runtime_redeploy_pending_components(refreshed),
+                    repo,
                 ) if refreshed.get("runtime_redeploy") else
                 self._get_machine_groups_for_components(remaining_components, repo)
             )
@@ -23792,7 +24800,11 @@ class DeployController:
                     if item.get("component_id") not in _component_id_set(refreshed.get("deployments", []))
                 ]
                 remaining_groups = (
-                    self._runtime_redeploy_machine_groups(refreshed, remaining, repo)
+                    self._runtime_redeploy_machine_groups(
+                        refreshed,
+                        self._runtime_redeploy_pending_components(refreshed),
+                        repo,
+                    )
                     if refreshed.get("runtime_redeploy") else
                     self._get_machine_groups_for_components(remaining, repo)
                 )
@@ -24128,7 +25140,9 @@ class DeployController:
             if c.get("component_id", "") not in _component_id_set(state.get("deployments", []))
         ]
         machine_groups = (
-            self._runtime_redeploy_machine_groups(state, remaining_components, repo)
+            self._runtime_redeploy_machine_groups(
+                state, self._runtime_redeploy_pending_components(state), repo,
+            )
             if state.get("runtime_redeploy") else
             self._get_machine_groups_for_components(remaining_components, repo)
         )
