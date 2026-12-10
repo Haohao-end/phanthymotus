@@ -575,10 +575,34 @@ def _static_display_eligible(machine) -> bool:
         "REPOSITORY_POLICY_MISSING", "OWNER_NOT_CONFIGURED",
     })
 
-def _unavailability_lines(machine_groups) -> list[str]:
-    # Each machine keeps its own reasons and its own owner set; owners are
-    # never merged across machines. Only machines carrying the current
-    # component scope are enumerated.
+def _approval_display_scope(machine) -> bool:
+    """Repository static authorization for machines that must stay visible.
+
+    ``_static_display_eligible`` additionally requires a unique binding, so an
+    IP conflict fails that gate even though the machine remains repository
+    authorized. Such a machine still owns a compatible component and must be
+    shown with its real blocker and no command, never silently dropped.
+    """
+    if not isinstance(machine, dict):
+        return False
+    return machine.get("repository_scope_authorized") is True
+
+
+def _unavailability_render(machine_groups, *, suppressed_aliases=None):
+    """Render blocking reasons once and report the machines actually shown.
+
+    Returns ``(lines, rendered_aliases)``. ``rendered_aliases`` is the
+    casefolded set of aliases whose lines were appended, so callers decide
+    "already explained" from real output rather than from the mere presence
+    of a diagnosed reason. ``suppressed_aliases`` are machines that already
+    received an approval command: their reasons would duplicate the command
+    block, so they are skipped here.
+    """
+    suppressed = {
+        alias.casefold() for alias in suppressed_aliases or ()
+        if isinstance(alias, str) and alias
+    }
+    seen = set()
     lines = []
     for group in machine_groups if isinstance(machine_groups, (list, tuple)) else []:
         if not isinstance(group, dict):
@@ -587,6 +611,10 @@ def _unavailability_lines(machine_groups) -> list[str]:
         alias = _machine_alias(group)
         if not alias or not reasons:
             continue
+        folded_alias = alias.casefold()
+        if folded_alias in suppressed or folded_alias in seen:
+            continue
+        seen.add(folded_alias)
         owner_text = _owner_label(_display_values(group.get("owners")),
                                   mention=False)
         for reason in reasons:
@@ -594,7 +622,14 @@ def _unavailability_lines(machine_groups) -> list[str]:
                 f"- `{_escape(alias)}`（负责人：{owner_text}）："
                 f"{_escape(reason)}"
             )
-    return lines
+    return lines, seen
+
+
+def _unavailability_lines(machine_groups) -> list[str]:
+    # Each machine keeps its own reasons and its own owner set; owners are
+    # never merged across machines. Only machines carrying the current
+    # component scope are enumerated.
+    return _unavailability_render(machine_groups)[0]
 
 def runtime_image_checks_block(
     runtime_checks, components, *, lifecycle_status: str = "",
@@ -1727,6 +1762,105 @@ def _failed_next_action(
     return lines
 
 
+def _approval_pending_lines(
+    machine_groups, components, component_ids: set[str],
+    rendered_aliases: set[str], explained_aliases: set[str],
+) -> list[str]:
+    """Render compatible machines that have no executable approval command.
+
+    A machine is only hidden when it already has a rendered approval command.
+    The mere presence of an endpoint dict is not proof that a command exists:
+    the address may be shared with another machine, or it may only cover
+    already-deployed components. Those machines keep their Owner and
+    compatible components, state the real reason and never receive a command.
+    """
+    component_map = {
+        item.get("component_id"): item for item in components or []
+        if isinstance(item, dict) and isinstance(item.get("component_id"), str)
+    }
+    rendered = {alias.casefold() for alias in rendered_aliases}
+    explained = {alias.casefold() for alias in explained_aliases}
+    lines = []
+    seen = set()
+    for group in machine_groups if isinstance(machine_groups, (list, tuple)) else []:
+        if not isinstance(group, dict):
+            continue
+        alias = _machine_alias(group)
+        folded_alias = alias.casefold()
+        if not alias or folded_alias in rendered or folded_alias in seen:
+            continue
+        compatible_ids = {
+            value for value in group.get("compatible_component_ids") or []
+            if isinstance(value, str) and value in component_ids
+        }
+        if not compatible_ids:
+            continue
+        owner_text = _owner_label(_display_values(group.get("owners")),
+                                  mention=False)
+        notes = _machine_unavailability_notes(group)
+        if notes:
+            # A Service blocker outside the static display gate (for example an
+            # IP conflict) is shown once with its true reason and no command.
+            # Blockers the unavailability section already rendered are skipped.
+            if folded_alias in explained:
+                continue
+            seen.add(folded_alias)
+            lines.append(
+                f"- `{_escape(alias)}`（负责人：{owner_text}）："
+                + "；".join(_escape(note) for note in notes)
+            )
+            continue
+        labels = []
+        for component_id in sorted(compatible_ids):
+            label = _runtime_component_label(component_map.get(component_id, {}))
+            if label:
+                labels.append(_escape(label))
+        endpoint_scope = []
+        for endpoint in group.get("verified_endpoints") or []:
+            if not isinstance(endpoint, dict):
+                continue
+            ip = _canonical_ip(endpoint.get("ip", ""))
+            if not ip:
+                continue
+            endpoint_ids = {
+                value for value in endpoint.get("component_ids") or []
+                if isinstance(value, str) and value in compatible_ids
+            }
+            endpoint_scope.append((ip, endpoint_ids))
+        seen.add(folded_alias)
+        lines.extend([
+            f"- `{_escape(alias)}`（负责人：{owner_text}）",
+            f"  兼容组件：{'、'.join(labels) or '当前适配组件'}",
+        ])
+        if endpoint_scope:
+            covered_any = False
+            for ip, endpoint_ids in endpoint_scope:
+                address_labels = [
+                    _escape(_runtime_component_label(component_map.get(item, {}))
+                            or "当前适配组件")
+                    for item in sorted(endpoint_ids)
+                ]
+                address_labels = [label for label in address_labels if label]
+                if address_labels:
+                    covered_any = True
+                    lines.append(
+                        f"  已验证地址 `{_escape(ip)}`："
+                        f"{'、'.join(address_labels)}"
+                    )
+                else:
+                    lines.append(
+                        f"  已验证地址 `{_escape(ip)}`：未覆盖当前待部署组件"
+                    )
+            lines.append(
+                "  当前审批地址无法唯一绑定到这台机器，暂时不能审批。"
+                if covered_any else
+                "  当前待部署组件尚未在任何地址通过验证，暂时不能审批。"
+            )
+        else:
+            lines.append("  当前连接及审批条件尚未确认，暂时不能审批。")
+    return lines
+
+
 def _approval_command_lines(
     status: str, deployments, components, machine_groups,
     approval_machine_scope: str | None, *,
@@ -1808,11 +1942,18 @@ def _approval_command_lines(
              or aliases_by_ip.get(row["ip"]) == {row["alias"]})
     }
     seen = set()
+    command_aliases: set[str] = set()
+    group_by_alias = {
+        _machine_alias(group).casefold(): group
+        for group in machine_groups or []
+        if isinstance(group, dict) and _machine_alias(group)
+    }
     for row in rows:
         command = f"/approve_deploy machine={row['ip']}"
         if command in seen:
             continue
         seen.add(command)
+        command_aliases.add(row["alias"])
         if component_ids and component_ids.issubset(row["component_ids"]):
             if row["physical_id"]:
                 full_machine_ids.add(row["physical_id"])
@@ -1827,26 +1968,41 @@ def _approval_command_lines(
             label = _runtime_component_label(component_map.get(component_id, {}))
             if label:
                 labels.append(_escape(label))
+        row_group = group_by_alias.get(row["alias"].casefold())
+        unverified_labels = []
+        if isinstance(row_group, dict):
+            for component_id in sorted({
+                value for value in row_group.get("compatible_component_ids") or []
+                if isinstance(value, str) and value in component_ids
+                and value not in row["component_ids"]
+            }):
+                label = _runtime_component_label(component_map.get(component_id, {}))
+                if label:
+                    unverified_labels.append(_escape(label))
         lines.extend([
             "",
             f"- `{_escape(row['alias'])}`（`{_escape(row['ip'])}`）"
             + (f" · {_escape(row['label'])}" if row["label"] else ""),
             f"  负责人：{_owner_label(row['owners'], mention=False)}",
-            f"  兼容组件：{'、'.join(labels) or '当前适配组件'}",
-            f"  `{command}`",
         ])
+        if unverified_labels:
+            lines.extend([
+                f"  已验证组件：{'、'.join(labels) or '当前验证组件'}",
+                f"  未验证组件：{'、'.join(unverified_labels)}",
+            ])
+        else:
+            lines.append(f"  兼容组件：{'、'.join(labels) or '当前适配组件'}")
+        lines.append(f"  `{command}`")
     if component_ids and not seen:
         if isinstance(policy_status, dict) and policy_status.get("authorized") is not True:
             lines.extend(["", "当前仓库机器授权不可用，暂时不能执行机器审批。"])
         elif (isinstance(policy_status, dict)
               and policy_status.get("machines_configured") is not True):
             lines.extend(["", "当前仓库没有有效的授权机器配置，暂时不能执行机器审批。"])
-        else:
-            lines.extend([
-                "",
-                "当前没有 Agent Core 已确认可用且具备当前仓库授权、机器身份和组件兼容性的地址，"
-                "暂时没有可执行的审批命令。",
-            ])
+        # When the component scope is known but no verified command exists, the
+        # next-action lead above already states there are no verifiable
+        # approval addresses (with the no-duplicate guard); the Agent Core
+        # detail below would repeat the same fact, so it is omitted here.
         if blocked_hint:
             lines.extend(["", blocked_hint])
     # All branches append the status query entry exactly once at the end.
@@ -1857,17 +2013,30 @@ def _approval_command_lines(
     # verified command exists. Only machines carrying the current component
     # scope are enumerated.
     if component_ids:
-        unavailability_groups = [
+        display_groups = [
             group for group in machine_groups or []
             if isinstance(group, dict)
-            and _static_display_eligible(group)
+            and _approval_display_scope(group)
             and component_ids.intersection(group.get("compatible_component_ids") or [])
             and (scoped_alias is None
                  or _machine_alias(group) == scoped_alias)
         ]
-        unavailable = _unavailability_lines(unavailability_groups)
+        unavailable, explained_aliases = _unavailability_render(
+            display_groups, suppressed_aliases=command_aliases,
+        )
         if unavailable:
             lines.extend(["", "机器连通性与阻塞原因：", *unavailable])
+        # Machines without an executable command are still shown once: a
+        # static blocker keeps its true reason, an ambiguous or already
+        # deployed address keeps its Owner and verified scope, and neither
+        # ever receives a command. See _approval_pending_lines.
+        pending = _approval_pending_lines(
+            display_groups, components, component_ids,
+            command_aliases,
+            explained_aliases,
+        )
+        if pending:
+            lines.extend(["", "机器连接及审批条件尚待确认：", *pending])
 
     if status == "deploy-ready" and rows:
         lines.extend(["", "可选申请（不是审批前置条件）：", "`/request_deploy`"])

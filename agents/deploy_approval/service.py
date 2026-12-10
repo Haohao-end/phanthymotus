@@ -110,6 +110,11 @@ COMMAND_GUIDANCE_BATCH_FINALIZE_SECONDS = 0.5
 # Agent Core connections, while a slow/unreachable address no longer starves
 # a fast reachable one within the guidance probe budget.
 AGENT_CORE_ENDPOINT_PROBE_CONCURRENCY = 4
+# Render-contract version for the machine projection marker. Bump this whenever
+# the rendered machine/next-action section changes so a newer Summary renderer
+# invalidates older projections and rewrites them once. It participates in the
+# projection digest only; the marker schema (``v1``) is unchanged.
+MACHINE_PROJECTION_RENDER_CONTRACT = 2
 
 
 class DeployControllerError(Exception):
@@ -16349,6 +16354,11 @@ class DeployController:
             })
         projection_digest = hashlib.sha256(json.dumps({
             "version": 1,
+            # The render contract forces one rewrite of an older Summary whose
+            # text predates the current machine/next-action rendering. The
+            # HEAD, round, status, component, deployment and projection inputs
+            # below still guard every concurrent write.
+            "render_contract": MACHINE_PROJECTION_RENDER_CONTRACT,
             "policy_projection": projection_after,
             "status": state.get("status"),
             "components": self._canonical_component_snapshot(components),

@@ -41,6 +41,19 @@ logger = logging.getLogger(__name__)
 _OPEN_PR_PAGE_SIZE = 50
 _MAX_OPEN_PR_PAGES = 1000
 
+
+def _allow_environment_transport(config: Config) -> bool:
+    """Scope ambient proxy/CA inheritance to the explicit dev mode.
+
+    Production keeps the original ``trust_env=False`` contract: GitHub
+    traffic never follows HTTP(S)_PROXY/ALL_PROXY or SSL_CERT_* settings from
+    the process environment. The local development controller
+    (``DEPLOY_APPROVAL_MODE=dev``) may inherit the operator's proxy so GitHub
+    is reachable from the Mac. No proxy address is configured here.
+    """
+    return getattr(config, "deploy_approval_mode", "production") == "dev"
+
+
 @dataclass
 class PrSnapshot:
     """A strict, fail-closed snapshot of a PR's deploy-relevant fields.
@@ -104,7 +117,7 @@ class GitHubClient:
                 pool=config.connect_timeout,
             ),
             follow_redirects=False,
-            trust_env=False,
+            trust_env=_allow_environment_transport(config),
         )
         self._rate_limit_until = 0.0
         self._rate_limit_failures = 0
@@ -534,8 +547,13 @@ class GitHubClient:
             params = {"recursive": "1" if recursive_enabled else "0"}
 
         # Do not let an injected client silently attach ambient credentials or
-        # read proxy/TLS settings from the process environment.
-        if (getattr(self.http, "_trust_env", True) is not False
+        # read proxy/TLS settings from the process environment. Dev mode is
+        # the only place where environment transport is trusted, to let the
+        # local controller reach GitHub through the operator's proxy; the
+        # credential checks still apply in every mode.
+        env_transport_allowed = _allow_environment_transport(self.config)
+        if ((not env_transport_allowed
+                and getattr(self.http, "_trust_env", True) is not False)
                 or getattr(self.http, "auth", None) is not None
                 or "authorization" in getattr(self.http, "headers", {})
                 or bool(getattr(self.http, "cookies", {}))):

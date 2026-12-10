@@ -226,6 +226,49 @@ class EvidenceService:
         return [comment for comment in comments
                 if self._trusted_upload_notification(comment, marker)]
 
+    def _cos_fallback_allowed(self):
+        """Whether COS presigned notification links may be used.
+
+        This is a Mac local-development fallback only. A production Controller
+        always publishes the configured stable HTTPS origin, so production
+        notifications never depend on a COS signature or on the local COS
+        credentials.
+        """
+        return getattr(self.config, 'deploy_approval_mode', 'production') == 'dev'
+
+    @staticmethod
+    def _cos_notification_link(store, url, operation):
+        """Validate one COS link against this exact persisted attachment.
+
+        Returns ``(action, expiry)`` where ``action`` is ``'download'`` or
+        ``'preview'``, or ``(None, None)`` when the link is not a store-issued
+        URL bound to this record. The persisted ``object_key`` is the store's
+        own content-verified upload identity, so the store's existing signed-URL
+        validators are the single source of truth: they re-check the configured
+        bucket host, the exact object path, the attachment identity, the signing
+        fields and the signed window. No separate path parser is needed.
+        """
+        if store is None or not isinstance(operation, dict):
+            return None, None
+        now = int(time.time())
+        for action, name in (
+                ('download', 'download_url_expiry'),
+                ('preview', 'projection_inline_url_expiry')):
+            validator = getattr(store, name, None)
+            if not callable(validator):
+                continue
+            try:
+                expiry = validator(
+                    url, key=operation.get('object_key'),
+                    filename=operation.get('filename'),
+                    attachment_id=operation.get('attachment_id'),
+                )
+            except (TypeError, ValueError):
+                expiry = None
+            if isinstance(expiry, int) and expiry > now:
+                return action, expiry
+        return None, None
+
     def _notification_comment_body_ok(self, body, marker, operation, *, require_link=True):
         """Reject empty, marker-only or link-less upload notifications.
 
@@ -277,8 +320,33 @@ class EvidenceService:
             if page_path and parsed.path == page_path:
                 # The upload page is never an attachment download link.
                 return False
-            if not stable_netloc or parsed.netloc.lower() != stable_netloc:
+            cos_host = (getattr(self.store, 'projection_cos_host', '')
+                        if self.store is not None else '')
+            is_stable = bool(stable_netloc) and parsed.netloc.lower() == stable_netloc
+            is_cos = (isinstance(cos_host, str) and bool(cos_host)
+                      and parsed.netloc.lower() == cos_host.lower())
+            if is_cos and not self._cos_fallback_allowed():
+                # Production notifications only ever carry the stable HTTPS
+                # origin; a COS link there means the comment is stale.
                 return False
+            if not is_stable and not is_cos:
+                return False
+            if is_cos:
+                # The store's signed-URL validators re-check the bucket host,
+                # object path, attachment identity and signing window for this
+                # exact persisted record; a bare host match is not enough.
+                action, _expiry = self._cos_notification_link(
+                    self.store, match.group('url'), operation,
+                )
+                if action == 'download':
+                    download_links += 1
+                elif action == 'preview':
+                    # A validated inline preview for this exact attachment is
+                    # the only accepted non-download COS route.
+                    continue
+                else:
+                    return False
+                continue
             if parsed.path.endswith(f'/attachments/{attachment_id}/download'):
                 download_links += 1
             elif parsed.path.endswith(f'/attachments/{attachment_id}/preview'):
@@ -364,12 +432,11 @@ class EvidenceService:
         """Compare comments ignoring per-signature query strings.
 
         COS signatures are time-dependent, so the same attachment renders a
-        different URL query on each reconcile. Only the stable part of the
-        link (host + decoded object path) decides whether a comment needs an
-        in-place update; this prevents rewriting the same comment forever.
-        When a store and operation are provided, any existing COS link that has
-        expired or is within its 30-day renewal window is rejected so the
-        comment is updated in place.
+        different URL query on each reconcile. The stable part of the link
+        (host + decoded object path) must match, and every COS link already in
+        the comment is re-validated by :meth:`_cos_notification_link` even when
+        the stable parts agree. A link that has expired or is inside its 30-day
+        renewal window is rejected so the comment is updated in place.
         """
         if not isinstance(existing, str) or not isinstance(desired, str):
             return False
@@ -386,28 +453,24 @@ class EvidenceService:
         if pattern.sub(stable, existing) != pattern.sub(stable, desired):
             return False
         if store is not None and isinstance(operation, dict):
-            object_key = operation.get('object_key')
-            filename = operation.get('filename')
-            attachment_id = operation.get('attachment_id')
             cos_host = getattr(store, 'projection_cos_host', '')
-            if object_key and attachment_id and cos_host:
-                now = int(time.time())
-                for match in pattern.finditer(existing):
-                    url = match.group(0)
-                    if cos_host in url:
-                        expiry = None
-                        if callable(getattr(store, 'download_url_expiry', None)):
-                            expiry = store.download_url_expiry(
-                                url, key=object_key, filename=filename,
-                                attachment_id=attachment_id,
-                            )
-                        if expiry is None and callable(getattr(store, 'projection_inline_url_expiry', None)):
-                            expiry = store.projection_inline_url_expiry(
-                                url, key=object_key, filename=filename,
-                                attachment_id=attachment_id,
-                            )
-                        if expiry is None or expiry - now <= 30 * 24 * 3600:
-                            return False
+            if not isinstance(cos_host, str) or not cos_host:
+                return True
+            # A COS link already in the comment is reusable only when the same
+            # strict validator accepts it for this exact record and its signature
+            # still has more than the 30-day renewal window left. Host or
+            # attachment-id path fragments alone never confirm the link.
+            for match in pattern.finditer(existing):
+                url = match.group(0)
+                if cos_host.lower() not in url.lower():
+                    continue
+                action, expiry = EvidenceService._cos_notification_link(
+                    store, url, operation,
+                )
+                if action is None or expiry is None:
+                    return False
+                if expiry - int(time.time()) <= 30 * 24 * 3600:
+                    return False
         return True
 
     def _notification_identity(self, operation):
@@ -693,9 +756,12 @@ class EvidenceService:
         will never produce a visible notification, or ``NOTIFICATION_FAILED``
         when the comment body cannot be built safely.
 
-        A ready attachment stays pending until the configured stable HTTPS
-        origin is reachable. Notification links are built only for that origin;
-        the persisted attachment is retained for automatic backfill.
+        In production a ready attachment stays pending until the configured
+        stable HTTPS origin is reachable; notification links are built only for
+        that origin and the persisted attachment is retained for automatic
+        backfill. In Mac local development only, an unreachable stable origin
+        may fall back to a validated COS presigned URL that still binds this
+        exact repo/PR/HEAD/round/attachment identity.
         """
         if (not isinstance(operation, dict)
                 or str(operation.get('repo', '')).casefold() != str(repo).casefold()
@@ -740,28 +806,71 @@ class EvidenceService:
         from . import comments as comments_mod, evidence_auth
         from .config import is_stable_public_base_url
         public_base = getattr(self.config, 'evidence_public_base_url', '')
-        if (not is_stable_public_base_url(public_base)
-                or not await evidence_auth.public_https_ingress_ready_async(self.config)):
+        ingress_ready = (is_stable_public_base_url(public_base)
+                         and await evidence_auth.public_https_ingress_ready_async(self.config))
+        # The COS presigned fallback exists only for Mac local development when
+        # the production stable HTTPS ingress is not reachable. Production keeps
+        # the original stable-origin policy and never publishes a COS link.
+        cos_fallback = not ingress_ready and self._cos_fallback_allowed()
+        if not ingress_ready and not cos_fallback:
             return NOTIFICATION_PENDING, '', ''
         try:
-            capability = evidence_auth.issue_capability(
-                self.config, repo, pr_number, head_sha, round_id,
-                purpose=DOWNLOAD_PURPOSE,
-                resource='attachment:' + attachment_id,
-                expires_at=int(time.time()) + evidence_auth.DOWNLOAD_MAX_LIFETIME_SECONDS,
-            )
-            download_url = comments_mod.stable_attachment_url(
-                repo, pr_number, attachment_id, capability,
-                action='download', public_base_url=public_base,
-            )
-            preview_url = comments_mod.stable_attachment_url(
-                repo, pr_number, attachment_id, capability,
-                action='preview', public_base_url=public_base,
-            )
+            capability = None
+            if ingress_ready:
+                capability = evidence_auth.issue_capability(
+                    self.config, repo, pr_number, head_sha, round_id,
+                    purpose=DOWNLOAD_PURPOSE,
+                    resource='attachment:' + attachment_id,
+                    expires_at=int(time.time()) + evidence_auth.DOWNLOAD_MAX_LIFETIME_SECONDS,
+                )
+            stable_download = ""
+            stable_preview = ""
+            if ingress_ready and capability:
+                stable_download = comments_mod.stable_attachment_url(
+                    repo, pr_number, attachment_id, capability,
+                    action='download', public_base_url=public_base,
+                )
+                stable_preview = comments_mod.stable_attachment_url(
+                    repo, pr_number, attachment_id, capability,
+                    action='preview', public_base_url=public_base,
+                )
+            cos_validator = None
+            cos_download_url = ""
+            cos_preview_url = ""
+            if cos_fallback and self.store is not None:
+                object_key = operation.get('object_key')
+                if (callable(getattr(self.store, 'issue_projection_url', None))
+                        and isinstance(object_key, str) and object_key):
+                    try:
+                        cos_download_url = self.store.issue_projection_url(
+                            key=object_key, filename=operation.get('filename', ''),
+                            attachment_id=attachment_id,
+                        )
+                        # Images keep their inline preview through the store's
+                        # separate inline channel; video stays download-only.
+                        if (PurePosixPath(filename).suffix.lower()
+                                in {'.png', '.jpg', '.jpeg', '.gif', '.webp'}
+                                and callable(getattr(
+                                    self.store, 'issue_projection_inline_url', None))):
+                            cos_preview_url = self.store.issue_projection_inline_url(
+                                key=object_key, filename=filename,
+                                attachment_id=attachment_id,
+                            )
+                        # The store's signed-URL validators re-check the bucket
+                        # host, object path, attachment identity and signing
+                        # window for this exact persisted record.
+                        cos_validator = lambda value, action: (
+                            self._cos_notification_link(self.store, value, operation)[0]
+                            == ('download' if action == 'download' else 'preview'))
+                    except Exception:
+                        cos_download_url = ""
+                        cos_preview_url = ""
             body = comments_mod.evidence_upload_comment(
                 repo, pr_number, head_sha, round_id, attachment_id, filename,
-                download_url=download_url, preview_url=preview_url,
+                download_url=stable_download or cos_download_url,
+                preview_url=stable_preview or cos_preview_url,
                 public_base_url=public_base,
+                cos_url_validator=cos_validator if cos_fallback else None,
                 uploaded_by=uploaded_by,
             )
         except Exception as exc:
@@ -800,7 +909,8 @@ class EvidenceService:
                 repo, pr_number, attachment_id,
             )
             return NOTIFICATION_FAILED, '', ''
-        if f'(<{download_url}>)' not in body:
+        bound_url = stable_download or cos_download_url
+        if f'(<{bound_url}>)' not in body:
             logger.error(
                 'evidence ready notification has no bound download link %s#%s attachment=%s',
                 repo, pr_number, attachment_id,

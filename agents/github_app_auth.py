@@ -48,6 +48,10 @@ class GitHubAppAuth:
         The RS256 private key material (never persisted).
     http : httpx.AsyncClient | None
         Optional shared HTTP client. A private client is created when None.
+    trust_env : bool
+        Whether an owned client may inherit proxy/CA settings from the process
+        environment. Defaults to False (production contract); the factory
+        enables it only when the existing dev mode switch is set.
     """
 
     def __init__(
@@ -56,6 +60,7 @@ class GitHubAppAuth:
         installation_id: str,
         private_key: bytes,
         http: httpx.AsyncClient | None = None,
+        trust_env: bool = False,
     ) -> None:
         if not isinstance(app_id, str) or not app_id.strip():
             raise GitHubAppAuthError("app_id is required")
@@ -86,7 +91,7 @@ class GitHubAppAuth:
             self._http = httpx.AsyncClient(
                 timeout=httpx.Timeout(30.0, connect=10.0, read=15.0),
                 follow_redirects=False,
-                trust_env=False,
+                trust_env=trust_env,
             )
 
     # ------------------------------------------------------------------
@@ -307,6 +312,20 @@ def load_private_key_from_file(file_path: str) -> bytes:
     return key_data
 
 
+def _environment_transport_allowed() -> bool:
+    """Mirror Deploy Approval's existing mode switch for owned HTTP clients.
+
+    ``DEPLOY_APPROVAL_MODE`` is the established contract: only the explicit
+    ``dev`` mode lets the local controller inherit proxy/CA settings from the
+    process environment so GitHub is reachable from the Mac. Production (the
+    default) keeps ``trust_env=False``. No proxy address is configured here.
+    """
+    mode = os.getenv("DEPLOY_APPROVAL_MODE", "production").strip().lower()
+    if mode == "prod":
+        mode = "production"
+    return mode == "dev"
+
+
 def create_github_app_auth() -> GitHubAppAuth:
     """Create a GitHubAppAuth instance from environment variables.
 
@@ -332,6 +351,7 @@ def create_github_app_auth() -> GitHubAppAuth:
         app_id=app_id,
         installation_id=installation_id,
         private_key=private_key,
+        trust_env=_environment_transport_allowed(),
     )
 
 
