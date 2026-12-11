@@ -2721,39 +2721,137 @@ class DeployController:
         original_state: dict, expected_state: dict,
         expected_round_id: str,
     ) -> tuple[str, dict | None]:
-        """Classify an uncertain request_deploy lifecycle write by GitHub readback."""
+        """Classify an uncertain request_deploy lifecycle write by GitHub readback.
+
+        Returns one of these explicit, distinguishable outcomes:
+
+        - ``"committed"``              the lifecycle now holds exactly the state
+                                       this command constructed.
+        - ``"not_written"``            the business state is still the original
+                                       one (only cursor/clock drift is ignored),
+                                       so the same application may be retried.
+        - ``"conflict"``               another writer changed business fields;
+                                       never overwrite it.
+        - ``"head_changed"``           the PR HEAD advanced past this command.
+        - ``"authorization_invalid"``  PR author/state/comment no longer authorizes
+                                       this application; report, do not retry.
+        - ``"unknown"``                the write outcome cannot be read back.
+
+        Cursor-only drift is deliberately NOT treated as a conflict: the watcher
+        persists ``last_processed_comment_id`` independently, so a cursor bump
+        while this write was in flight must not poison the outcome.
+        """
+        stage = "read_context"
         try:
             pr = await self.proxy.get_pr(repo, pr_number)
             persisted_state = await self.proxy.read_hidden_state(repo, pr_number)
+            stage = "validate_pr"
             if (not isinstance(pr, dict)
                     or pr.get("number") != pr_number
                     or pr.get("state") != "open"
                     or pr.get("merged") or pr.get("draft")):
+                logger.info(
+                    "request_deploy write recovery repo=%s pr=%s head=%s comment_id=%s stage=%s outcome=authorization_invalid reason=pr_not_open",
+                    repo, pr_number, expected_head, comment_id, stage,
+                )
+                return "authorization_invalid", None
+            # The REAL PR HEAD must equal the command's expected HEAD before
+            # any decision on committed/not_written/conflict. A HEAD advance
+            # means the application was issued for code that is no longer the
+            # PR HEAD; it is head_changed, never committed or not_written.
+            pr_head = (pr.get("head", {}).get("sha", "")
+                       if isinstance(pr.get("head"), dict) else "")
+            if not isinstance(pr_head, str) or not re.fullmatch(r"[0-9a-f]{40}", pr_head):
+                logger.info(
+                    "request_deploy write recovery repo=%s pr=%s head=%s comment_id=%s stage=%s outcome=unknown reason=head_unreadable",
+                    repo, pr_number, expected_head, comment_id, stage,
+                )
                 return "unknown", None
+            if pr_head != expected_head:
+                logger.info(
+                    "request_deploy write recovery repo=%s pr=%s head=%s new_head=%s comment_id=%s stage=%s outcome=head_changed",
+                    repo, pr_number, expected_head, pr_head, comment_id, stage,
+                )
+                return "head_changed", None
             base = pr.get("base", {})
             base_repo = base.get("repo", {}) if isinstance(base, dict) else {}
             if (not isinstance(base_repo, dict)
                     or not isinstance(base_repo.get("full_name"), str)
                     or base_repo["full_name"].casefold() != repo.casefold()):
+                logger.info(
+                    "request_deploy write recovery repo=%s pr=%s head=%s comment_id=%s stage=%s outcome=unknown reason=base_repo_mismatch",
+                    repo, pr_number, expected_head, comment_id, stage,
+                )
                 return "unknown", None
-            pr_head = (pr.get("head", {}).get("sha", "")
-                       if isinstance(pr.get("head"), dict) else "")
-            if not isinstance(pr_head, str) or not re.fullmatch(r"[0-9a-f]{40}", pr_head):
-                return "unknown", None
+            stage = "validate_author"
             pr_user = pr.get("user", {})
             pr_author_id = str(pr_user.get("id") or "") if isinstance(pr_user, dict) else ""
             if not pr_author_id or pr_author_id != expected_author_id:
-                return "unknown", None
-            request_comment = await self._revalidate_request_deploy_comment(
-                repo, pr_number, comment_id, expected_author_id,
+                logger.info(
+                    "request_deploy write recovery repo=%s pr=%s head=%s comment_id=%s stage=%s outcome=authorization_invalid reason=author_changed",
+                    repo, pr_number, expected_head, comment_id, stage,
+                )
+                return "authorization_invalid", None
+            stage = "validate_comment"
+            comment_status, request_comment = (
+                await self._revalidate_request_deploy_comment_status(
+                    repo, pr_number, comment_id, expected_author_id,
+                )
             )
-            if request_comment is None:
+            if comment_status == "read_failed":
+                # A GitHub read failure is NOT proof the request is invalid.
+                # Classify as unknown so the caller keeps the source command
+                # unconsumed and re-verifies later; never claim the application
+                # was not created.
+                logger.info(
+                    "request_deploy write recovery repo=%s pr=%s head=%s comment_id=%s stage=%s outcome=unknown reason=source_comment_unreadable",
+                    repo, pr_number, expected_head, comment_id,
+                    "validate_comment_read",
+                )
                 return "unknown", None
+            if request_comment is None:
+                # The comment is readable but no longer authorizes this request
+                # (edited, reassigned, or no longer a request_deploy). The write
+                # may still have landed before that change: if the persisted
+                # state proves this exact command committed, report the truth
+                # instead of claiming nothing was created.
+                persisted_command = (
+                    persisted_state.get("command")
+                    if isinstance(persisted_state, dict) else None
+                )
+                if (isinstance(persisted_state, dict)
+                        and persisted_state.get("status") == "deploy-requested"
+                        and persisted_state.get("head_sha") == expected_head
+                        and isinstance(persisted_command, dict)
+                        and persisted_command.get("comment_id") == comment_id
+                        and persisted_command.get("kind") == "request_deploy"
+                        and persisted_command.get("phase") == "completed"
+                        and round_id_for_state(persisted_state) == expected_round_id):
+                    logger.info(
+                        "request_deploy write recovery repo=%s pr=%s head=%s comment_id=%s stage=%s outcome=committed reason=source_comment_invalid_but_persisted",
+                        repo, pr_number, expected_head, comment_id, stage,
+                    )
+                    return "committed", copy.deepcopy(persisted_state)
+                logger.info(
+                    "request_deploy write recovery repo=%s pr=%s head=%s comment_id=%s stage=%s outcome=authorization_invalid reason=source_comment_invalid",
+                    repo, pr_number, expected_head, comment_id, stage,
+                )
+                return "authorization_invalid", None
+            stage = "validate_head"
             if pr_head != expected_head:
+                logger.info(
+                    "request_deploy write recovery repo=%s pr=%s head=%s new_head=%s comment_id=%s stage=%s outcome=head_changed",
+                    repo, pr_number, expected_head, pr_head, comment_id, stage,
+                )
                 return "head_changed", None
             if not isinstance(persisted_state, dict):
+                logger.info(
+                    "request_deploy write recovery repo=%s pr=%s head=%s comment_id=%s stage=%s outcome=unknown reason=state_unreadable",
+                    repo, pr_number, expected_head, comment_id, stage,
+                )
                 return "unknown", None
 
+            stage = "classify"
             command = persisted_state.get("command", {})
             committed = (
                 persisted_state.get("status") == "deploy-requested"
@@ -2771,7 +2869,8 @@ class DeployController:
                 and expected_state.get("command", {}).get("kind") == "request_deploy"
                 and expected_state.get("command", {}).get("phase") == "completed"
                 and round_id_for_state(expected_state) == expected_round_id
-                and expected_state.get("last_processed_comment_id") == comment_id
+                and isinstance(expected_state.get("last_processed_comment_id"), int)
+                and expected_state.get("last_processed_comment_id") >= comment_id
             )
             if committed:
                 actual = copy.deepcopy(persisted_state)
@@ -2784,16 +2883,128 @@ class DeployController:
                 actual.pop("last_processed_comment_id", None)
                 expected.pop("last_processed_comment_id", None)
                 if actual == expected:
+                    logger.info(
+                        "request_deploy write recovery repo=%s pr=%s head=%s comment_id=%s stage=%s outcome=committed",
+                        repo, pr_number, expected_head, comment_id, stage,
+                    )
                     return "committed", copy.deepcopy(persisted_state)
-            if persisted_state == original_state:
+            # Cursor/clock drift is not a business change. Compare the durable
+            # business signature so a watcher cursor bump during the write in
+            # flight cannot masquerade as a conflicting writer.
+            if (self._reply_business_state_signature(persisted_state)
+                    == self._reply_business_state_signature(original_state)):
+                logger.info(
+                    "request_deploy write recovery repo=%s pr=%s head=%s comment_id=%s stage=%s outcome=not_written",
+                    repo, pr_number, expected_head, comment_id, stage,
+                )
                 return "not_written", None
-            return "unknown", None
+            logger.info(
+                "request_deploy write recovery repo=%s pr=%s head=%s comment_id=%s stage=%s outcome=conflict",
+                repo, pr_number, expected_head, comment_id, stage,
+            )
+            return "conflict", None
         except Exception as exc:
             logger.warning(
-                "request_deploy write recovery %s#%s comment_id=%s failed: %s",
-                repo, pr_number, comment_id, type(exc).__name__,
+                "request_deploy write recovery repo=%s pr=%s head=%s comment_id=%s stage=%s outcome=unknown reason=%s",
+                repo, pr_number, expected_head, comment_id, stage, type(exc).__name__,
             )
             return "unknown", None
+
+    async def _request_deploy_retry_baseline(
+        self, repo: str, pr_number: int, comment_id: int, *,
+        expected_head: str, original_state: dict,
+    ) -> tuple[str, dict | None]:
+        """Regenerate a consistent CAS baseline for one bounded write retry.
+
+        The first request_deploy write can fail its full-dict CAS purely because
+        the watcher persisted a cursor/clock update while the write was in
+        flight. Rebuilding the write against a stale baseline would then loop.
+        This re-reads the CURRENT lifecycle and only accepts it as a baseline
+        when its business fields still equal the pre-command snapshot (cue/
+        clock drift ignored). It never relaxes a guard: authorization, HEAD,
+        author, repo and Review evidence are still re-checked by the caller's
+        write_guard at write time.
+
+        Returns ``("ready", fresh_state)`` when a retry is safe, otherwise an
+        explicit terminal outcome the caller must honor.
+        """
+        try:
+            fresh = await self.proxy.read_hidden_state(repo, pr_number)
+        except Exception:
+            return "unknown", None
+        if not isinstance(fresh, dict):
+            return "unknown", None
+        if fresh.get("head_sha") != expected_head:
+            return "head_changed", None
+        if (self._reply_business_state_signature(fresh)
+                == self._reply_business_state_signature(original_state)):
+            return "ready", copy.deepcopy(fresh)
+        # Some other writer changed durable business fields; never overwrite.
+        return "conflict", None
+
+    async def _request_deploy_retry_readback(
+        self, repo: str, pr_number: int, comment_id: int, *,
+        expected_head: str, expected_round_id: str,
+    ) -> dict | None:
+        """Read back the durable state after a snapshotted retry write landed.
+
+        A successful retry must be proven from GitHub itself, never assumed:
+        the real PR HEAD, the hidden state, and the round/command binding written
+        by this exact application all have to agree on the same repo, PR, HEAD
+        and original source comment. Any read failure or mismatch is
+        UNCONFIRMED (``None``) so the caller reports ``unknown`` and never
+        upgrades a stale ``expected_state`` to success.
+        """
+        try:
+            pr = await self.proxy.get_pr(repo, pr_number)
+            latest = await self.proxy.read_hidden_state(repo, pr_number)
+        except Exception:
+            return None
+        if not isinstance(pr, dict) or not isinstance(latest, dict):
+            return None
+        pr_head = (
+            (pr.get("head") or {}).get("sha")
+            if isinstance(pr.get("head"), dict) else None
+        )
+        if (not isinstance(pr_head, str)
+                or re.fullmatch(r"[0-9a-f]{40}", pr_head) is None):
+            return None
+        # The readback must bind to the same PR and base repository the
+        # command was authored against; a fork or a different PR with the
+        # same HEAD must never count as confirmation.
+        base_repo = (pr.get("base") or {}).get("repo") or {}
+        if (not isinstance(base_repo, dict)
+                or base_repo.get("full_name", "").casefold() != repo.casefold()
+                or pr.get("number") != pr_number):
+            return None
+        if (not isinstance(pr.get("state"), str)
+                or pr.get("state") != "open"
+                or pr.get("merged") is True
+                or pr.get("draft") is True):
+            return None
+        if pr_head != expected_head or latest.get("head_sha") != pr_head:
+            return None
+        # Same for the hidden lifecycle: the application must have landed in
+        # the deploy-requested round of this exact PR.
+        if latest.get("status") != "deploy-requested":
+            return None
+        command = latest.get("command")
+        latest_cursor = latest.get("last_processed_comment_id")
+        if (not isinstance(command, dict)
+                or command.get("comment_id") != comment_id
+                or command.get("kind") != "request_deploy"
+                or command.get("phase") != "completed"
+                or type(latest_cursor) is not int
+                or latest_cursor < comment_id):
+            return None
+        # The round id must also bind to this exact command's round, not just
+        # to whatever round happens to be active now.
+        try:
+            if round_id_for_state(latest) != expected_round_id:
+                return None
+        except Exception:
+            return None
+        return latest
 
     def _machine_owner_logins(self, alias: str, repo: str) -> list[str]:
         """Validated, de-duplicated GitHub owner logins of one machine."""
@@ -3366,6 +3577,17 @@ class DeployController:
                             and isinstance(persisted_command, dict)
                             and persisted_command.get("comment_id") == comment_id
                             and persisted_command.get("kind") == "request_deploy"):
+                        # Re-dispatched committed application (e.g. after a
+                        # restart): complete the pieces a previous process may
+                        # not have finished — the status label and the
+                        # idempotent owner notice. The Summary was written by
+                        # the committed lifecycle write; re-projecting the label
+                        # is idempotent. A legacy "uncertain" bound reply cannot
+                        # gain a second result marker, so settlement converges
+                        # through the durable owner-notice marker instead.
+                        await self._project_status_best_effort(
+                            repo, pr_number, "deploy-requested",
+                        )
                         return await self._ensure_request_deploy_notice(
                             repo, pr_number, comment_id,
                         )
@@ -3446,12 +3668,36 @@ class DeployController:
                 return True
 
             async def persist_request_deploy(
-                write_operation, *, original_state: dict,
-                expected_state: dict,
+                write_factory, *, original_state: dict,
+                expected_state: dict, retry_factory=None,
             ) -> tuple[str, dict | None]:
+                """Persist one request_deploy, classifying the outcome truthfully.
+
+                ``write_factory`` is a zero-argument callable returning a fresh
+                coroutine for the guarded lifecycle write, so a bounded retry
+                builds a new write instead of re-awaiting one object.
+
+                ``retry_factory`` (optional) is an async callable that re-reads
+                the CURRENT lifecycle and returns ``(status, coroutine)``. It
+                regenerates a consistent CAS snapshot from the fresh state while
+                re-applying the same write_guard — it never bypasses a check.
+                When the world moved for a real reason it returns a terminal
+                status instead of a coroutine.
+
+                A request_deploy never contacts Agent Core; it is a lifecycle
+                record. So an unconfirmed write is a persistence problem to be
+                read back and, when safe, retried — never a deployment outcome.
+
+                Returns ``(outcome, recovered_state)`` where outcome is one of
+                ``committed``/``not_written``/``head_changed``/
+                ``authorization_invalid``/``conflict``/``unknown``. The caller
+                decides the visible reply; this helper only reports truth and
+                performs exactly ONE bounded re-apply when the readback proves
+                the first write did not land and the world is unchanged.
+                """
                 write_error = None
                 try:
-                    written = await write_operation
+                    written = await write_factory()
                 except Exception as exc:
                     write_error = exc
                     written = False
@@ -3465,14 +3711,95 @@ class DeployController:
                     expected_state=expected_state,
                     expected_round_id=round_id_for_state(expected_state),
                 )
-                if outcome == "unknown":
-                    uncertain = DeployOutcomeUncertain(
-                        "request_deploy lifecycle write outcome could not be confirmed"
+                if outcome in {"head_changed", "authorization_invalid", "conflict",
+                               "committed"}:
+                    return outcome, recovered_state
+                if outcome == "not_written":
+                    # The readback proves nothing was persisted and only
+                    # cursor/clock drift separates the current state from the
+                    # pre-command snapshot. Re-apply exactly ONCE. If a fresh
+                    # CAS snapshot can be regenerated safely, use it so the
+                    # retry is not doomed by the very drift that failed the
+                    # first write; otherwise fall back to the original baseline,
+                    # which still fails closed if anything moved for real.
+                    stage = "retry_readback_unconfirmed"
+                    logger.info(
+                        "request_deploy write retry repo=%s pr=%s head=%s comment_id=%s stage=%s reason=not_written",
+                        repo, pr_number, pr_head, comment_id, stage,
                     )
-                    if write_error is not None:
-                        raise uncertain from write_error
-                    raise uncertain
-                return outcome, recovered_state
+                    retry_coro = None
+                    if callable(retry_factory):
+                        try:
+                            retry_status, retry_coro = await retry_factory()
+                        except Exception as exc:
+                            retry_status, retry_coro = "unknown", None
+                            logger.info(
+                                "request_deploy write retry snapshot repo=%s pr=%s head=%s comment_id=%s stage=%s reason=%s",
+                                repo, pr_number, pr_head, comment_id, stage,
+                                type(exc).__name__,
+                            )
+                        if retry_status != "ready":
+                            logger.info(
+                                "request_deploy write retry repo=%s pr=%s head=%s comment_id=%s stage=%s outcome=%s",
+                                repo, pr_number, pr_head, comment_id, stage,
+                                retry_status,
+                            )
+                            return retry_status, None
+                    try:
+                        retried = (
+                            await retry_coro if retry_coro is not None
+                            else await write_factory()
+                        )
+                    except Exception as exc:
+                        retried = False
+                        logger.info(
+                            "request_deploy write retry repo=%s pr=%s head=%s comment_id=%s stage=%s reason=%s",
+                            repo, pr_number, pr_head, comment_id, stage,
+                            type(exc).__name__,
+                        )
+                    if retried is True:
+                        if retry_coro is not None and callable(retry_factory):
+                            # The retry wrote a freshly regenerated snapshot.
+                            # Return the ACTUAL persisted state, bound to this
+                            # exact repo/PR/HEAD/round/comment. If it cannot be
+                            # read back, the write is UNCONFIRMED: never fall
+                            # back to the stale expected_state and claim success
+                            # when nothing proved the retry landed.
+                            latest = await self._request_deploy_retry_readback(
+                                repo, pr_number, comment_id,
+                                expected_head=pr_head,
+                                expected_round_id=round_id_for_state(expected_state),
+                            )
+                            if isinstance(latest, dict):
+                                return "committed", latest
+                            logger.warning(
+                                "request_deploy write retry readback unconfirmed repo=%s pr=%s head=%s comment_id=%s stage=retry_readback",
+                                repo, pr_number, pr_head, comment_id,
+                            )
+                            return "unknown", None
+                        return "committed", copy.deepcopy(expected_state)
+                    # Resolve the retry against the now-current state. The
+                    # write guard and CAS already re-validated every safety
+                    # precondition, so this is a classification, not a bypass.
+                    outcome, recovered_state = await self._recover_request_deploy_write(
+                        repo, pr_number, comment_id,
+                        expected_head=pr_head,
+                        expected_author_id=pr_author_id,
+                        original_state=original_state,
+                        expected_state=expected_state,
+                        expected_round_id=round_id_for_state(expected_state),
+                    )
+                    return outcome, recovered_state
+                # outcome == "unknown": the lifecycle write cannot be read back.
+                # Never claim success. The source command is only consumed after
+                # a confirmed, source-bound reply is posted by the caller, so a
+                # restart can still re-read GitHub and settle the application.
+                logger.warning(
+                    "request_deploy write outcome unknown repo=%s pr=%s head=%s comment_id=%s stage=classify reason=%s",
+                    repo, pr_number, pr_head, comment_id,
+                    type(write_error).__name__ if write_error is not None else "readback_unavailable",
+                )
+                return "unknown", None
 
             async def report_request_deploy_head_changed() -> bool:
                 try:
@@ -3702,9 +4029,23 @@ class DeployController:
                     )
                 else:
                     machine_groups = []
-                fresh_request_comment = await self._revalidate_request_deploy_comment(
+                # Same distinction as the write-recovery path: a GitHub read
+                # failure is NOT proof that the request became invalid, and it
+                # must never be answered as "the application is invalid".
+                # Leave the command unconsumed so it is re-dispatched later
+                # (bounded by the watcher's own recovery backoff).
+                (
+                    fresh_comment_status,
+                    fresh_request_comment,
+                ) = await self._revalidate_request_deploy_comment_status(
                     repo, pr_number, comment_id, pr_author_id,
                 )
+                if fresh_comment_status == "read_failed":
+                    logger.warning(
+                        "runtime drift request_deploy source unreadable repo=%s pr=%s head=%s comment_id=%s — leave retryable",
+                        repo, pr_number, pr_head, comment_id,
+                    )
+                    return False
                 if fresh_request_comment is None:
                     await self._post_command_reply(
                         repo, pr_number, comment_id,
@@ -3724,7 +4065,7 @@ class DeployController:
                 )
                 request_machine_projection_version = self._machine_projection_version(repo)
 
-                async def guard_drift_request_authorization() -> bool:
+                async def _evaluate_drift_request_guard(projection_version: str) -> bool:
                     fresh_comment = await self._revalidate_request_deploy_comment(
                         repo, pr_number, comment_id, pr_author_id,
                     )
@@ -3740,7 +4081,7 @@ class DeployController:
                         return False
                     try:
                         if (self._machine_projection_version(repo)
-                                != request_machine_projection_version):
+                                != projection_version):
                             return False
                     except Exception:
                         return False
@@ -3750,9 +4091,172 @@ class DeployController:
                         expected_components=fresh_state.get("components", []),
                     )
 
+                def _drift_retry_machine_scope(scope_state: dict):
+                    """Pending drift components + their CURRENT static machine
+                    candidates, re-derived for a bounded retry."""
+                    retry_ids = self._runtime_redeploy_pending_ids(scope_state)
+                    retry_components = [
+                        component for component in scope_state.get("components", [])
+                        if isinstance(component, dict)
+                        and component.get("component_id") in retry_ids
+                    ]
+                    retry_groups = self._runtime_redeploy_machine_groups(
+                        scope_state, retry_components, repo,
+                    )
+                    return retry_components, retry_groups
+
+                async def guard_drift_request_authorization() -> bool:
+                    return await _evaluate_drift_request_guard(
+                        request_machine_projection_version,
+                    )
+
                 expected_working_state = copy.deepcopy(working_state)
+                # Never lower a cursor the watcher already advanced while the
+                # drift round was prepared; the command still binds to its id.
+                drift_previous_cursor = fresh_state.get("last_processed_comment_id")
+                if (type(drift_previous_cursor) is int
+                        and drift_previous_cursor > comment_id):
+                    expected_working_state["last_processed_comment_id"] = (
+                        drift_previous_cursor
+                    )
+
+                def _drift_write(
+                    fresh_baseline: dict, fresh_working_state: dict,
+                    write_markdown: str, write_guard,
+                ):
+                    # Never lower a cursor the watcher advanced concurrently.
+                    fresh_cursor = fresh_baseline.get("last_processed_comment_id")
+                    if type(fresh_cursor) is not int or fresh_cursor < comment_id:
+                        fresh_cursor = comment_id
+                    fresh_working_state["last_processed_comment_id"] = fresh_cursor
+                    return self._write_lifecycle_with_history(
+                        repo, pr_number, fresh_working_state, write_markdown,
+                        event={
+                            "event": "Runtime image drift redeployment requested",
+                            "lifecycle": f"`{_current_status}` → `deploy-requested`",
+                            "timestamp": comments_mod.beijing_now_str(),
+                        },
+                        expected_lifecycle_state=fresh_baseline,
+                        write_guard=write_guard,
+                        archive_reason="Confirmed runtime image drift redeployment request",
+                    )
+
+                async def retry_drift_request_deploy_write():
+                    status, fresh_baseline = await self._request_deploy_retry_baseline(
+                        repo, pr_number, comment_id,
+                        expected_head=pr_head, original_state=fresh_state,
+                    )
+                    if status != "ready" or not isinstance(fresh_baseline, dict):
+                        return status, None
+                    # Re-derive the machine config/markdown/guard for the retry
+                    # instead of reusing the pre-write snapshot: the machine
+                    # projection may have changed while the first write was in
+                    # flight. The rebound guard still re-checks comment/PR/HEAD/
+                    # author/repo/Review, so no check is relaxed. Read the
+                    # version BEFORE deriving the machine groups, then re-check
+                    # AFTER the last render, so a stale authorization never
+                    # reaches a persisted Summary.
+                    try:
+                        retry_projection_before = (
+                            self._machine_projection_version(repo)
+                        )
+                        retry_components, retry_machine_groups = (
+                            _drift_retry_machine_scope(expected_working_state)
+                        )
+                        retry_machine_groups = (
+                            await self._machine_groups_verify_endpoints_for_guidance(
+                                retry_machine_groups, repo, retry_components,
+                                time.monotonic()
+                                + COMMAND_GUIDANCE_MACHINE_PROBE_BUDGET_SECONDS,
+                            )
+                        )
+                        retry_projection_version = (
+                            self._machine_projection_version(repo)
+                        )
+                        if retry_projection_version != retry_projection_before:
+                            # Authorization/projection changed while probing;
+                            # the verified endpoints are stale, so render
+                            # without them exactly like the original path.
+                            retry_machine_groups = []
+                        # An empty (degraded) group set has never been
+                        # verified; only pass _machine_groups_verified=True
+                        # when real groups were actually verified.
+                        retry_markdown = await self._deploy_requested_markdown(
+                            repo, pr_number, pr_head, retry_components,
+                            retry_machine_groups,
+                            test_only=self._is_test_only_pr(fresh_pr),
+                            deployments=self._enrich_deployments_for_render(
+                                expected_working_state.get("deployments", []), repo,
+                            ),
+                            _machine_groups_verified=bool(retry_machine_groups),
+                            _machine_projection_state=expected_working_state,
+                        )
+                        retry_projection_after = (
+                            self._machine_projection_version(repo)
+                        )
+                        if retry_projection_after != retry_projection_before:
+                            # The authorization/projection moved after the
+                            # groups were verified and while the markdown was
+                            # being rendered. Re-capture the version BEFORE
+                            # re-deriving the groups, re-verify the fresh
+                            # endpoints (never reuse a stale or empty set), and
+                            # re-check AFTER the last render. Regenerate at
+                            # most once; if it still does not agree, defer the
+                            # write rather than publishing old-authority machine
+                            # commands or notifying owners against a stale
+                            # authorization.
+                            retry_projection_before = (
+                                self._machine_projection_version(repo)
+                            )
+                            retry_components, retry_machine_groups = (
+                                _drift_retry_machine_scope(
+                                    expected_working_state)
+                            )
+                            retry_machine_groups = (
+                                await self._machine_groups_verify_endpoints_for_guidance(
+                                    retry_machine_groups, repo, retry_components,
+                                    time.monotonic()
+                                    + COMMAND_GUIDANCE_MACHINE_PROBE_BUDGET_SECONDS,
+                                )
+                            )
+                            retry_markdown = await self._deploy_requested_markdown(
+                                repo, pr_number, pr_head, retry_components,
+                                retry_machine_groups,
+                                test_only=self._is_test_only_pr(fresh_pr),
+                                deployments=self._enrich_deployments_for_render(
+                                    expected_working_state.get("deployments", []),
+                                    repo,
+                                ),
+                                _machine_groups_verified=bool(retry_machine_groups),
+                                _machine_projection_state=expected_working_state,
+                            )
+                            retry_projection_after = (
+                                self._machine_projection_version(repo)
+                            )
+                            if retry_projection_after != retry_projection_before:
+                                logger.warning(
+                                    "runtime drift request_deploy retry "
+                                    "projection unstable repo=%s pr=%s head=%s "
+                                    "comment_id=%s — defer write",
+                                    repo, pr_number, pr_head, comment_id,
+                                )
+                                return "unknown", None
+                        retry_guard = lambda: _evaluate_drift_request_guard(
+                            retry_projection_after,
+                        )
+                    except Exception as exc:
+                        logger.info(
+                            "runtime drift request_deploy write retry refresh failed repo=%s pr=%s head=%s comment_id=%s reason=%s",
+                            repo, pr_number, pr_head, comment_id, type(exc).__name__,
+                        )
+                        return "unknown", None
+                    return "ready", _drift_write(
+                        fresh_baseline, copy.deepcopy(expected_working_state),
+                        retry_markdown, retry_guard,
+                    )
+
                 write_outcome, recovered_state = await persist_request_deploy(
-                    self._write_lifecycle_with_history(
+                    lambda: self._write_lifecycle_with_history(
                         repo, pr_number, working_state, request_markdown,
                         event={
                             "event": "Runtime image drift redeployment requested",
@@ -3765,11 +4269,34 @@ class DeployController:
                     ),
                     original_state=fresh_state,
                     expected_state=expected_working_state,
+                    retry_factory=retry_drift_request_deploy_write,
                 )
-                if write_outcome == "not_written":
-                    return False
                 if write_outcome == "head_changed":
                     return await report_request_deploy_head_changed()
+                if write_outcome in {"authorization_invalid", "conflict"}:
+                    await self._post_command_reply(
+                        repo, pr_number, comment_id,
+                        "保存部署申请时代码或授权状态发生了变化，"
+                        "创建结果未能确认；请按 PR Summary 的最新状态重新操作。",
+                        topic="request-deploy-write-authorization-changed",
+                        result="uncertain",
+                    )
+                    # A concurrent write changed the business state: the outcome
+                    # is unconfirmed, never a confirmed success. The source must
+                    # stay unconsumed so it is re-dispatched under a fresh
+                    # guard rather than being completed on an unknown result.
+                    return False
+                if write_outcome != "committed":
+                    # not_written / unknown: the write is not confirmed.
+                    # request_deploy has no Agent Core side effect, so posting a
+                    # final reply here would only mark the source consumed while
+                    # nothing was saved. Leave the command unconsumed so the
+                    # watcher re-dispatches it under the same guards.
+                    logger.warning(
+                        "runtime drift request_deploy write unconfirmed repo=%s pr=%s head=%s comment_id=%s outcome=%s stage=leave_retryable",
+                        repo, pr_number, pr_head, comment_id, write_outcome,
+                    )
+                    return False
                 working_state = recovered_state or working_state
                 await self._project_status_best_effort(repo, pr_number, "deploy-requested")
                 return await self._ensure_request_deploy_notice(
@@ -3827,33 +4354,49 @@ class DeployController:
                 "phase": "completed",
                 "args": {},
             }
-            state["last_processed_comment_id"] = comment_id
+            # The cursor binds to the source command itself. If this write is
+            # lost, nothing is persisted; if it lands, this command is the last
+            # consumed input for the round. A reply/bot comment must never
+            # become the cursor that marks this command processed. Never LOWER a
+            # cursor the watcher already advanced concurrently.
+            previous_cursor = previous_state.get("last_processed_comment_id")
+            if type(previous_cursor) is int and previous_cursor > comment_id:
+                state["last_processed_comment_id"] = previous_cursor
+            else:
+                state["last_processed_comment_id"] = comment_id
 
             request_machine_projection_version = self._machine_projection_version(repo)
-            async def guard_request_deploy_authorization() -> bool:
-                fresh_comment = await self._revalidate_request_deploy_comment(
-                    repo, pr_number, comment_id, pr_author_id,
-                )
-                fresh_pr = await self.proxy.get_pr(repo, pr_number)
-                fresh_user = fresh_pr.get("user", {}) if isinstance(fresh_pr, dict) else {}
-                if not bool(
-                    fresh_comment is not None
-                    and isinstance(fresh_pr, dict)
-                    and fresh_pr.get("state") == "open"
-                    and not fresh_pr.get("merged")
-                    and not fresh_pr.get("draft")
-                    and fresh_pr.get("head", {}).get("sha") == pr_head
-                    and isinstance(fresh_user, dict)
-                    and str(fresh_user.get("id") or "") == pr_author_id
-                ):
-                    return False
-                try:
-                    return (
-                        self._machine_projection_version(repo)
-                        == request_machine_projection_version
+
+            def _make_request_deploy_guard(projection_version: str):
+                async def guard_request_deploy_authorization() -> bool:
+                    fresh_comment = await self._revalidate_request_deploy_comment(
+                        repo, pr_number, comment_id, pr_author_id,
                     )
-                except Exception:
-                    return False
+                    fresh_pr = await self.proxy.get_pr(repo, pr_number)
+                    fresh_user = fresh_pr.get("user", {}) if isinstance(fresh_pr, dict) else {}
+                    if not bool(
+                        fresh_comment is not None
+                        and isinstance(fresh_pr, dict)
+                        and fresh_pr.get("state") == "open"
+                        and not fresh_pr.get("merged")
+                        and not fresh_pr.get("draft")
+                        and fresh_pr.get("head", {}).get("sha") == pr_head
+                        and isinstance(fresh_user, dict)
+                        and str(fresh_user.get("id") or "") == pr_author_id
+                    ):
+                        return False
+                    try:
+                        return (
+                            self._machine_projection_version(repo)
+                            == projection_version
+                        )
+                    except Exception:
+                        return False
+                return guard_request_deploy_authorization
+
+            guard_request_deploy_authorization = _make_request_deploy_guard(
+                request_machine_projection_version,
+            )
 
             # Validate state before persisting
             self._validate_hidden_state(state)
@@ -3869,8 +4412,129 @@ class DeployController:
                 "timestamp": comments_mod.beijing_now_str(),
             }
             expected_request_state = copy.deepcopy(state)
+
+            def _request_deploy_write(
+                fresh_baseline: dict, fresh_state: dict,
+                write_markdown: str, write_guard,
+            ):
+                # The retry must never lower the cursor the watcher already
+                # advanced while the first write was in flight. The command
+                # still binds to its own id, but the persisted cursor is the
+                # max of that id and the current durable cursor.
+                fresh_cursor = fresh_baseline.get("last_processed_comment_id")
+                if type(fresh_cursor) is not int or fresh_cursor < comment_id:
+                    fresh_cursor = comment_id
+                fresh_state["last_processed_comment_id"] = fresh_cursor
+                return self._write_lifecycle_with_history(
+                    repo, pr_number, fresh_state, write_markdown, event=event,
+                    expected_lifecycle_state=fresh_baseline,
+                    write_guard=write_guard,
+                    archive_reason="New deployment request",
+                )
+
+            async def retry_request_deploy_write():
+                status, fresh_baseline = await self._request_deploy_retry_baseline(
+                    repo, pr_number, comment_id,
+                    expected_head=pr_head, original_state=previous_state,
+                )
+                if status != "ready" or not isinstance(fresh_baseline, dict):
+                    return status, None
+                # A bounded retry must not reuse the pre-write machine config or
+                # the markdown/guard derived from it: the machine projection may
+                # have changed while the first write was in flight. Capture the
+                # CURRENT projection version BEFORE re-deriving the machine
+                # groups, then re-check it AFTER the async markdown render; if
+                # the projection moved, never publish the stale command —
+                # regenerate the groups against the new projection, or safely
+                # degrade to empty groups with the approval commands suppressed.
+                try:
+                    projection_version_before = self._machine_projection_version(
+                        repo,
+                    )
+                    retry_machine_groups = self._get_machine_groups_for_components(
+                        remaining_request_components, repo,
+                    )
+                    retry_markdown = await self._deploy_requested_markdown(
+                        repo, pr_number, pr_head, components,
+                        retry_machine_groups,
+                        test_only=self._is_test_only_pr(pr_data),
+                        _machine_projection_state=expected_request_state,
+                    )
+                    projection_version_after = self._machine_projection_version(
+                        repo,
+                    )
+                    if projection_version_after != projection_version_before:
+                        # The machine projection moved while the groups were
+                        # being re-derived and rendered: any markdown built
+                        # from the pre-change projection is stale, so rebuild
+                        # without verified endpoints exactly like the drift
+                        # path, never publishing authorizations against the
+                        # old projection. Re-capture the version BEFORE
+                        # re-deriving the groups, re-verify the fresh
+                        # endpoints (never reuse a stale or empty set), and
+                        # re-check AFTER the last render. Regenerate at most
+                        # once; if it still does not agree, defer the write so
+                        # a stale authorization never reaches a persisted
+                        # Summary.
+                        projection_version_before = self._machine_projection_version(
+                            repo,
+                        )
+                        retry_machine_groups = self._get_machine_groups_for_components(
+                            remaining_request_components, repo,
+                        )
+                        retry_machine_groups = (
+                            await self._machine_groups_verify_endpoints_for_guidance(
+                                retry_machine_groups, repo, components,
+                                time.monotonic()
+                                + COMMAND_GUIDANCE_MACHINE_PROBE_BUDGET_SECONDS,
+                            )
+                        )
+                        retry_markdown = await self._deploy_requested_markdown(
+                            repo, pr_number, pr_head, components,
+                            retry_machine_groups,
+                            test_only=self._is_test_only_pr(pr_data),
+                            _machine_projection_state=expected_request_state,
+                        )
+                        if retry_machine_groups is None:
+                            # The degraded render is async like every other
+                            # markdown path and must be awaited; publishing a
+                            # coroutine object as the lifecycle markdown would
+                            # corrupt the record. Degrade to empty groups with
+                            # the approval commands suppressed so no stale
+                            # authorization is published.
+                            retry_markdown = await self._deploy_requested_markdown(
+                                repo, pr_number, pr_head, components, [],
+                                test_only=self._is_test_only_pr(pr_data),
+                                _machine_projection_state=expected_request_state,
+                                _suppress_approval_commands=True,
+                            )
+                        projection_version_after = self._machine_projection_version(
+                            repo,
+                        )
+                        if projection_version_after != projection_version_before:
+                            logger.warning(
+                                "request_deploy write retry projection "
+                                "unstable repo=%s pr=%s head=%s comment_id=%s "
+                                "— defer write",
+                                repo, pr_number, pr_head, comment_id,
+                            )
+                            return "unknown", None
+                    retry_guard = _make_request_deploy_guard(
+                        projection_version_after,
+                    )
+                except Exception as exc:
+                    logger.info(
+                        "request_deploy write retry refresh failed repo=%s pr=%s head=%s comment_id=%s reason=%s",
+                        repo, pr_number, pr_head, comment_id, type(exc).__name__,
+                    )
+                    return "unknown", None
+                return "ready", _request_deploy_write(
+                    fresh_baseline, copy.deepcopy(expected_request_state),
+                    retry_markdown, retry_guard,
+                )
+
             write_outcome, recovered_state = await persist_request_deploy(
-                self._write_lifecycle_with_history(
+                lambda: self._write_lifecycle_with_history(
                     repo, pr_number, state, markdown, event=event,
                     expected_lifecycle_state=previous_state,
                     write_guard=guard_request_deploy_authorization,
@@ -3878,11 +4542,43 @@ class DeployController:
                 ),
                 original_state=previous_state,
                 expected_state=expected_request_state,
+                retry_factory=retry_request_deploy_write,
             )
-            if write_outcome == "not_written":
-                return False
             if write_outcome == "head_changed":
                 return await report_request_deploy_head_changed()
+            if write_outcome in {"authorization_invalid", "conflict"}:
+                # The world moved (head/author/authorization or a concurrent
+                # write) between validation and persistence. The outcome is
+                # unconfirmed, not disproven: request_deploy has no Agent Core
+                # side effect, so nothing can be answered as created or
+                # rejected until the result is truly confirmed. Leave the
+                # command UNCONSUMED so the watcher re-dispatches it under a
+                # fresh guard rather than marking it completed on an unknown
+                # outcome.
+                await self._post_command_reply(
+                    repo, pr_number, comment_id,
+                    "当前代码或授权状态在保存部署申请时发生了变化，"
+                    "创建结果未能确认；请按 PR Summary 的最新状态重新操作。",
+                    topic="request-deploy-write-authorization-changed",
+                    result="uncertain",
+                )
+                return False
+            if write_outcome != "committed":
+                # not_written / unknown: the lifecycle write could not be
+                # confirmed. request_deploy never contacts Agent Core, so there
+                # are no deployment side effects to report. Posting a final
+                # reply here would mark the source command consumed even though
+                # nothing was saved, which is exactly how a request was lost.
+                # Instead leave the command UNCONSUMED: the watcher re-reads the
+                # hidden state, sees this command is still pending, and
+                # re-dispatches it on a later cycle (idempotent under the same
+                # CAS/HEAD/author/authorization guards). A restart recovers the
+                # same way because the cursor was never advanced.
+                logger.warning(
+                    "request_deploy write unconfirmed repo=%s pr=%s head=%s comment_id=%s outcome=%s stage=leave_retryable",
+                    repo, pr_number, pr_head, comment_id, write_outcome,
+                )
+                return False
             state = recovered_state or state
             await self._project_status_best_effort(repo, pr_number, "deploy-requested")
             return await self._ensure_request_deploy_notice(
@@ -10429,40 +11125,24 @@ class DeployController:
                 and phase not in {"executing", "uncertain"}):
             return ""
         if drift:
-            lines = ["最近的检查记录显示运行镜像与本轮批准镜像不一致，需要重新部署。"]
-            lines.extend(self._runtime_mismatch_detail_lines(state, drift))
-            lines.extend(self._runtime_drift_owner_lines(drift, repo))
-            commands: list[str] = []
+            drift_checks = drift
+            drift_commands: list[str] = []
             if repo:
                 try:
-                    commands = list(dict.fromkeys(await self._runtime_drift_command_lines(
+                    drift_commands = list(dict.fromkeys(await self._runtime_drift_command_lines(
                         state, repo, pr_number=pr_number,
                         allow_live_probe=allow_live_probe,
                     )))
                 except Exception:
-                    commands = []
-            if commands:
-                lines.extend([
-                    "",
-                    "可以直接按当前已验证的机器 IP 执行重新审批命令：",
-                    *[f"`{line}`" for line in commands],
-                ])
-            else:
-                lines.extend([
-                    "",
-                    "当前没有通过仓库授权、设备身份和 Agent Core 验证的可用地址，"
-                    "暂时不能生成重新审批命令。",
-                ])
-            lines.extend([
-                "",
-                "申请部署是可选步骤，不是审批前提；如需申请，由 PR 作者执行：",
-                "`/request_deploy`",
-                "",
-                "确认镜像一致前不能申请验收、记录验收结果或合并。",
-                "如需查询最新机器状态，执行：",
-                "`/deploy_status`",
-            ])
-            return "\n".join(lines)
+                    drift_commands = []
+            result = self._drift_rejection_lines(
+                state, accepted=False, drift_checks=drift_checks,
+                identity_checks=identity, drift_commands=drift_commands,
+                repo=repo,
+            )
+            if not result:
+                return ""
+            return result
         if identity:
             return (
                 "历史部署的设备身份需要重新确认，确认前不能申请验收或记录验收结果。"
@@ -12606,6 +13286,67 @@ class DeployController:
         return (
             "confirmed_sent" if args.get("post_response_confirmed") is True
             else "attempted_unknown"
+        )
+
+    async def _uncertain_reply_lead_for_source(
+        self, repo: str, pr_number: int, comment_id: int,
+        state: dict, head_sha: str,
+    ) -> str:
+        """Command-kind-specific wording for an unconfirmed command result.
+
+        The trusted original command is re-read from GitHub and parsed. This is
+        the ONLY basis for choosing the prompt: a ``request_deploy`` save can
+        never be described as a sent deployment, an ``approve_deploy`` must keep
+        its real deployment safety wording, every other command gets its own
+        operation prompt, and an unreadable/unknown command gets neutral text.
+
+        The mere presence of ``deployment_post_outcome`` is never used to infer
+        the command kind; it only refines the wording once ``approve_deploy``
+        has already been established from the source command itself.
+        """
+        kind = ""
+        try:
+            origin = await self.proxy.get_comment(repo, comment_id)
+        except Exception:
+            origin = None
+        if isinstance(origin, dict) and isinstance(origin.get("body"), str):
+            try:
+                parsed, _ = self._parse_command_error(
+                    origin["body"], comment_id=comment_id,
+                )
+            except Exception:
+                parsed = None
+            if parsed is not None:
+                intent = parsed.intent if isinstance(parsed.intent, str) else ""
+                kind = intent or (parsed.kind if isinstance(parsed.kind, str) else "")
+        if kind == "request_deploy":
+            return "部署申请的保存结果暂时无法确认，系统正在核实申请状态。"
+        if kind == "approve_deploy":
+            post_outcome = None
+            if isinstance(head_sha, str) and head_sha:
+                try:
+                    post_outcome = self._deployment_post_outcome_for_command(
+                        state, head_sha, comment_id,
+                    )
+                except Exception:
+                    post_outcome = None
+            if post_outcome == "confirmed_sent":
+                return "部署请求已确认发送，实际运行结果尚待确认；请勿重复审批。"
+            if post_outcome == "attempted_unknown":
+                return "已尝试发送部署请求，但是否送达尚无法确认；请勿重复审批。"
+            return (
+                "这次部署审批的结果暂时无法确认；系统不会重复发送部署请求，"
+                "请以 PR Summary 当前显示的状态为准。"
+            )
+        if kind == "request_acceptance":
+            return "验收申请的提交结果暂时无法确认，系统正在核实申请状态。"
+        if kind == "record_test":
+            return "验收结果的记录结果暂时无法确认，系统正在核实。"
+        if kind in {"deploy_status", "deploy_help"}:
+            return "查询结果暂时无法确认，请稍后重试。"
+        return (
+            "这条命令的处理结果暂时无法确认。系统不会重复执行这条命令；"
+            "请以 PR Summary 当前显示的状态为准。"
         )
 
     @classmethod
@@ -15332,6 +16073,91 @@ class DeployController:
                            repo, pr_number, type(exc).__name__)
             return ""
 
+    @staticmethod
+    def _bound_notice_marker(
+        repo: str, pr_number: int, head_sha: str, round_id: str,
+        comment_id: int, topic: str,
+    ) -> str:
+        """Stable identity marker of one command-bound owner notice."""
+        identity = "\0".join((repo, str(pr_number), head_sha, round_id,
+                              str(comment_id), topic))
+        return "<!-- deploy-approval-notice:v1:" + hashlib.sha256(
+            identity.encode("utf-8"),
+        ).hexdigest() + " -->"
+
+    async def request_deploy_owner_notice_delivered(
+        self, repo: str, pr_number: int, comment_id: int,
+    ) -> bool | None:
+        """Durably confirm a committed request_deploy's owner notice on GitHub.
+
+        Returns ``True`` when the idempotent owner notice for this round and
+        command is already posted, ``False`` when it is provably absent, and
+        ``None`` when the current state cannot be read or does not describe this
+        exact committed application. The watcher uses this so settlement does
+        not depend on in-process bookkeeping: after a restart an already
+        notified application is recognised without re-dispatching forever.
+        """
+        try:
+            state = await self.proxy.read_hidden_state(repo, pr_number)
+            comments = await self.proxy.get_issue_comments(repo, pr_number)
+        except Exception:
+            return None
+        if not isinstance(state, dict) or not isinstance(comments, list):
+            return None
+        command = state.get("command")
+        head_sha = state.get("head_sha")
+        if (state.get("status") != "deploy-requested"
+                or not isinstance(head_sha, str)
+                or not re.fullmatch(r"[0-9a-f]{40}", head_sha)
+                or not isinstance(command, dict)
+                or command.get("comment_id") != comment_id
+                or command.get("kind") != "request_deploy"
+                or command.get("phase") != "completed"):
+            return None
+        if round_id_for_state(state) != make_round_id(head_sha, comment_id):
+            return None
+        runtime_bindings = state.get("runtime_redeploy", [])
+        is_runtime_redeploy = (
+            isinstance(runtime_bindings, list) and bool(runtime_bindings)
+        )
+        topics = (
+            ("runtime-redeploy-request-created",) if is_runtime_redeploy
+            else ("deployment-requested-next-approver",)
+        )
+        markers = {
+            self._bound_notice_marker(
+                repo, pr_number, head_sha, round_id_for_state(state),
+                comment_id, topic,
+            )
+            for topic in topics
+        }
+        reply_marker_re = re.compile(
+            r"<!--\s*deploy-approval-reply-to-comment:(\d+)\s*-->"
+        )
+        result_marker_re = re.compile(
+            r"<!--\s*deploy-approval-result:([a-z-]+)\s*-->"
+        )
+        for item in comments:
+            if (not isinstance(item, dict)
+                    or not isinstance(item.get("body"), str)
+                    or not self.proxy.is_bot_comment(item)):
+                continue
+            if not any(marker in item["body"] for marker in markers):
+                continue
+            # A bound notice alone is not durable confirmation: the commit-
+            # ment must also carry an explicit terminal result (accepted or
+            # rejected) on the trusted bot reply, and that reply must be
+            # bound to THIS command's comment, not to some other command.
+            bound_id_match = reply_marker_re.search(item["body"])
+            if (bound_id_match is None
+                    or int(bound_id_match.group(1)) != comment_id):
+                continue
+            results = result_marker_re.findall(item["body"])
+            if (len(results) != 1 or results[0] not in {"accepted", "rejected"}):
+                continue
+            return True
+        return False
+
     async def _post_bound_notice(
         self, repo: str, pr_number: int, *, head_sha: str, round_id: str,
         comment_id: int, topic: str, message: str,
@@ -15356,22 +16182,24 @@ class DeployController:
             state = await self.proxy.read_hidden_state(repo, pr_number)
             origin = await self.proxy.get_comment(repo, comment_id)
             comments = await self.proxy.get_issue_comments(repo, pr_number)
+            labels = await self.proxy.get_issue_labels(repo, pr_number)
         except Exception as exc:
             logger.warning("notice preflight %s#%s failed: %s",
                            repo, pr_number, type(exc).__name__)
             return False
         api_base = self.config.github_api_url.rstrip("/")
         expected_issue_url = f"{api_base}/repos/{repo}/issues/{pr_number}"
-        expected_comment_url = f"{api_base}/repos/{repo}/issues/comments/{comment_id}"
+        source_comment_url = f"{api_base}/repos/{repo}/issues/comments/{comment_id}"
         if (not isinstance(pr, dict) or pr.get("state") != "open" or pr.get("merged")
                 or pr.get("draft") or (pr.get("head") or {}).get("sha") != head_sha
                 or not isinstance(origin, dict) or origin.get("id") != comment_id
-                or origin.get("url") != expected_comment_url
+                or origin.get("url") != source_comment_url
                 or origin.get("issue_url") != expected_issue_url
                 or not isinstance(origin.get("created_at"), str)
                 or origin.get("updated_at") != origin.get("created_at")
                 or (self.proxy.is_bot_comment(origin) and not allow_bot_origin)
-                or not isinstance(comments, list)):
+                or not isinstance(comments, list)
+                or not isinstance(labels, list)):
             return False
         if isinstance(state, dict) and state.get("head_sha") == head_sha:
             if round_id_for_state(state) != round_id:
@@ -15385,11 +16213,9 @@ class DeployController:
                     or command.get("kind") != expected_command_kind
                     or command.get("comment_id") != comment_id):
                 return False
-        identity = "\0".join((repo, str(pr_number), head_sha, round_id,
-                               str(comment_id), topic))
-        marker = "<!-- deploy-approval-notice:v1:" + hashlib.sha256(
-            identity.encode("utf-8"),
-        ).hexdigest() + " -->"
+        marker = self._bound_notice_marker(
+            repo, pr_number, head_sha, round_id, comment_id, topic,
+        )
         reply_marker = "<!-- deploy-approval-reply-to-comment:" + str(comment_id) + " -->"
         reply_marker_re = re.compile(
             r"<!--\s*deploy-approval-reply-to-comment:(\d+)\s*-->"
@@ -15397,6 +16223,20 @@ class DeployController:
         result_marker_re = re.compile(
             r"<!--\s*deploy-approval-result:([a-z-]+)\s*-->"
         )
+
+        def _is_progress_reply_body(body):
+            """Match the watcher's progress-reply detection so in-flight
+            replies are never consumed as final answers."""
+            visible = re.sub(r"<!--.*?-->", "", body, flags=re.DOTALL).casefold()
+            progress_phrases = (
+                "正在检查部署条件",
+                "预检已通过，正在准备部署请求",
+                "部署条件已通过，正在准备发送部署请求",
+                "部署 post 已发送，正在确认运行镜像",
+                "正在核对结果，请勿重复审批",
+                "尚未发送部署 post",
+            )
+            return any(phrase in visible for phrase in progress_phrases)
 
         def found_marker(items):
             return next((item for item in items
@@ -15406,45 +16246,252 @@ class DeployController:
                          and self.proxy.is_bot_comment(item)), None)
 
         def existing_final_result(items):
-            bound = [
-                item for item in items
-                if isinstance(item, dict)
-                and isinstance(item.get("body"), str)
-                and self.proxy.is_bot_comment(item)
-                and str(comment_id) in reply_marker_re.findall(item["body"])
-            ]
-            if not bound:
-                return False, ""
-            if len(bound) != 1:
-                return True, ""
-            body_value = bound[0]["body"]
-            if (reply_marker_re.findall(body_value) != [str(comment_id)]):
-                return True, ""
-            results = result_marker_re.findall(body_value)
-            if len(results) != 1 or results[0] not in {
-                    "accepted", "rejected", "uncertain"}:
-                return True, ""
-            return True, results[0]
+            """Classify trusted bot bindings bound to this source comment.
+
+            Returns a five-class tuple, matching the watcher's final-result
+            protocol:
+
+            * ``(0, None, "", "")`` — no binding at all: not even a
+              non-progress binding reply exists on this comment. The caller
+              may post one.
+            * ``(1, bot_comment_id, body, result)`` — exactly one legal
+              binding: a trusted bot reply that carries exactly one
+              reply-to marker bound to this comment and exactly one terminal
+              marker in {accepted, rejected, uncertain}, on the body seen in
+              the snapshot.
+            * ``(-1, None, "", "")`` — malformed binding: a non-progress
+              binding reply exists, but it carries zero, multiple, or an
+              unknown terminal marker. It is an unparseable final claim,
+              never "no result".
+            * ``(-2, None, "", "")`` — duplicate binding: more than one
+              legal binding reply claims this comment. An ambiguous claim.
+            * ``(-3, None, "", "")`` — malformed binding coexists with a
+              legal one: conflicting final claims on the same comment.
+
+            Malformed or duplicate bindings must never trigger a second
+            terminal reply, and they must never be read as "no binding".
+            Progress replies are ignored everywhere.
+            """
+            legal = []
+            malformed = False
+            for item in items:
+                if (not isinstance(item, dict)
+                        or not isinstance(item.get("body"), str)
+                        or not self.proxy.is_bot_comment(item)):
+                    continue
+                if _is_progress_reply_body(item["body"]):
+                    continue
+                if str(comment_id) not in reply_marker_re.findall(item["body"]):
+                    continue
+                ids = reply_marker_re.findall(item["body"])
+                if ids != [str(comment_id)]:
+                    # Zero markers is a missing binding; multiple markers are
+                    # conflicting claims — either way it is malformed, not a
+                    # clean continuation.
+                    malformed = True
+                    continue
+                results = result_marker_re.findall(item["body"])
+                if len(results) != 1 or results[0] not in {"accepted", "rejected", "uncertain"}:
+                    malformed = True
+                    continue
+                legal.append((item.get("id"), item["body"], results[0]))
+            if not legal:
+                if malformed:
+                    # Malformed binding reply exists but carries no usable
+                    # terminal marker: unparseable final claim, never a
+                    # legitimate "nothing posted" answer.
+                    return -1, None, "", ""
+                # No binding of any kind exists on this comment.
+                return 0, None, "", ""
+            if len(legal) > 1:
+                # Multiple legal claims — ambiguous.
+                return -2, None, "", ""
+            if malformed:
+                # A malformed claim coexists with a legal one — conflicting
+                # final claims on the same comment.
+                return -3, None, "", ""
+            cid, body_value, existing = legal[0]
+            return 1, cid, body_value, existing
 
         notice_result = result
-        has_final, existing_result = existing_final_result(comments)
-        if has_final and result is not None:
+        classification, bot_comment_id, bound_reply_body, existing_result = \
+            existing_final_result(comments)
+        bot_comment_url = f"{api_base}/repos/{repo}/issues/comments/{bot_comment_id}" if isinstance(bot_comment_id, int) and bot_comment_id > 0 else None
+        if classification == 1 and result is not None:
             if not existing_result:
+                # A bound marker with an unparseable/empty result: the
+                # source still owes a well-formed terminal answer; do not
+                # consume it and do not claim success.
                 self._record_command_reply_delivery(
                     repo, pr_number, comment_id, False,
                 )
                 return False
-            if existing_result == result or (
-                    existing_result == "uncertain" and result == "accepted"):
-                # A source command may have only one terminal result marker.
-                # Later completion topics remain deliverable, but cannot
-                # replace an earlier result or add a second marker.
+            if existing_result == result:
+                # Same marker already: no notice needed.
                 notice_result = None
+            elif (existing_result == "uncertain"
+                  and result in {"accepted", "rejected"}):
+                # Uncertain is never terminal for request_deploy. Rebuild the
+                # terminal answer on the ORIGINAL TRUSTED BOT REPLY with the
+                # same standard reply construction the POST path uses, so it
+                # always carries BOT_MARKER, exactly one source reply marker
+                # bound to this comment, exactly one terminal result marker,
+                # the notice marker, and the correct visible reply.
+                bound_reply_match = reply_marker_re.search(bound_reply_body)
+                bound_reply_has_marker = marker in bound_reply_body
+
+                if result == "rejected":
+                    # A rejection must carry the real QA block the Watcher's
+                    # final-result protocol requires (single qa marker, a
+                    # valid QA dict, a unique status label, and the
+                    # next_commands visible in the reply). The rejection is
+                    # never judged by the malformed body built below: the
+                    # real QA is constructed and verified BEFORE the PATCH
+                    # attempt, and the patch target must show exactly this
+                    # body. There is no preflight parse error for bound
+                    # notices — command replies carry their own.
+                    try:
+                        qa = self._final_reply_qa(
+                            pr, labels, topic, message.strip())
+                        if not isinstance(qa, dict) or not qa:
+                            qa = None
+                    except Exception:
+                        qa = None
+                else:
+                    qa = None
+
+                new_body = "\n".join([
+                    comments_mod.BOT_MARKER,
+                    marker,
+                    f"<!-- deploy-approval-result:{result} -->",
+                    bound_reply_match.group(0),
+                    "",
+                    message.strip(),
+                    *(["<!-- deploy-approval-qa:"
+                       + json.dumps(qa, ensure_ascii=False) + " -->"]
+                      if qa else []),
+                ])
+                if not new_body.strip():
+                    notice_result = result
+                else:
+                    # Unified protocol for uncertain → terminal substitution.
+                    # (1) Unconditionally verify the ORIGINAL Bot reply
+                    # before mutating it: exact identity, PR ownership,
+                    # intact original body and a single source marker, and
+                    # the original result still being uncertain. Never
+                    # update a changed or foreign reply in place; never
+                    # PATCH None.
+                    original_bot_id = None
+                    reply_is_original = (
+                        isinstance(bot_comment_id, int)
+                        and bot_comment_id > 0
+                        and bot_comment_id != comment_id
+                        and isinstance(bound_reply_body, str)
+                    )
+                    if not reply_is_original:
+                        self._record_command_reply_delivery(
+                            repo, pr_number, comment_id, False,
+                        )
+                        return False
+                    try:
+                        re_read = await self.proxy.get_comment(
+                            repo, bot_comment_id)
+                    except Exception:
+                        re_read = None
+                    if not (isinstance(re_read, dict)
+                            and isinstance(re_read.get("id"), int)
+                            and re_read.get("id") == bot_comment_id
+                            and bot_comment_url is not None
+                            and re_read.get("url") == bot_comment_url
+                            and re_read.get("issue_url") == f"{expected_issue_url}"
+                            and self.proxy.is_bot_comment(re_read)
+                            and isinstance(re_read.get("body"), str)
+                            and re_read["body"] == bound_reply_body
+                            and reply_marker_re.findall(re_read["body"]) == [str(comment_id)]):
+                        # The reply changed mid-flight: keep verifying
+                        # without mutating anything.
+                        self._record_command_reply_delivery(
+                            repo, pr_number, comment_id, False,
+                        )
+                        return False
+                    terminal_markers = result_marker_re.findall(re_read["body"])
+                    if terminal_markers != ["uncertain"]:
+                        # The source already decided (accepted/rejected);
+                        # never overwrite its own terminal answer.
+                        self._record_command_reply_delivery(
+                            repo, pr_number, comment_id, False,
+                        )
+                        return False
+                    original_bot_id = bot_comment_id
+                    # (1b) Verify the constructed terminal body against the
+                    # preflight QA and the Watcher's full protocol BEFORE the
+                    # PATCH; the patch target must carry exactly this content.
+                    if not self._rejected_qa_present(new_body, result):
+                        logger.warning(
+                            "terminal substitution rejected reply QA check "
+                            "failed %s#%s", repo, pr_number)
+                        self._record_command_reply_delivery(
+                            repo, pr_number, comment_id, False,
+                        )
+                        return False
+                    # (2) PATCH the updated body, then an INDEPENDENT GET of
+                    # the original Bot comment on BOTH the success and the
+                    # exception path — never reuse the PATCH response as the
+                    # final read-back evidence and never fall through to a
+                    # second POST.
+                    try:
+                        written = await self.proxy.update_comment(
+                            repo, original_bot_id, new_body)
+                        re_read = None
+                    except Exception as exc:
+                        logger.warning(
+                            "terminal substitution of uncertain reply "
+                            "failed %s#%s: %s",
+                            repo, pr_number, type(exc).__name__,
+                        )
+                    try:
+                        re_read = await self.proxy.get_comment(
+                            repo, original_bot_id)
+                    except Exception:
+                        re_read = None
+                    # (3) Confirm the GET read-back: real Bot identity, exact
+                    # comment ID, PR ownership, full body and markers. If the
+                    # reply is a terminal rejection it must also carry the
+                    # real QA metadata verified above; otherwise it stays
+                    # unconfirmed.
+                    confirmed = bool(
+                        isinstance(re_read, dict)
+                        and isinstance(re_read.get("id"), int)
+                        and re_read.get("id") == original_bot_id
+                        and bot_comment_url is not None
+                        and re_read.get("url") == bot_comment_url
+                        and re_read.get("issue_url") == f"{expected_issue_url}"
+                        and self.proxy.is_bot_comment(re_read)
+                        and isinstance(re_read.get("body"), str)
+                        and re_read["body"] == new_body)
+                    if confirmed:
+                        # Verified Bot, right comment ID (the patch target),
+                        # PR/HEAD ownership by preflight, full body, exactly
+                        # one source and one terminal marker. The patch landed.
+                        self._record_command_reply_delivery(repo, pr_number, comment_id, True)
+                        return True
+                    # Unconfirmed: the outcome stays unconfirmed, the source
+                    # stays unconsumed, and no second terminal reply is posted.
+                    self._record_command_reply_delivery(repo, pr_number, comment_id, False)
+                    return False
             else:
                 self._record_command_reply_delivery(
                     repo, pr_number, comment_id, False,
                 )
                 return False
+        # Malformed or duplicate bindings (classification < 0): no terminal
+        # claim may be posted on this comment. A binding-free comment
+        # (classification == 0) proceeds to post the notice; a single legal
+        # binding (classification == 1) proceeds only if the notice path
+        # actually needs one.
+        if classification not in {0, 1}:
+            self._record_command_reply_delivery(repo, pr_number, comment_id, False)
+            return False
         existing_notice = found_marker(comments)
         if existing_notice and notice_result is None:
             self._record_command_reply_delivery(repo, pr_number, comment_id, True)
@@ -15471,10 +16518,27 @@ class DeployController:
         body = "\n".join(body_parts)
 
         def is_delivered(items):
+            # Never judge a POST outcome from the pre-POST snapshot: re-read
+            # the bindings from the latest items and classify the fresh
+            # result, so a notice that landed is never read as absent.
+            classification, _, _, observed = existing_final_result(items)
+            if classification == 1 and notice_result is not None:
+                return observed == notice_result
             if notice_result is None:
-                return bool(found_marker(items))
-            has_result, observed = existing_final_result(items)
-            return has_result and observed == notice_result
+                # The owner notice itself must be the latest bound reply. A
+                # pre-existing normal accepted command reply is NOT proof the
+                # notice posted — the fresh notice marker must exist among
+                # the items too.
+                notice_item = found_marker(items)
+                if (notice_item is None
+                        or not isinstance(notice_item.get("body"), str)
+                        or marker not in notice_item["body"]
+                        or not self.proxy.is_bot_comment(notice_item)):
+                    return False
+                return classification == 1
+            # No single legal binding in the latest read: the notice may still
+            # be absent, pending, or malformed — never assume it posted.
+            return False
 
         try:
             posted = await self.proxy.post_issue_comment(repo, pr_number, body)
@@ -16993,10 +18057,18 @@ class DeployController:
         if effective_result == "uncertain":
             # This is recorded before the first GitHub read. Until the current
             # HEAD/round/comment-bound lifecycle state is available, recovery
-            # must not inherit wording that claims a deployment was sent.
-            reply_outcome_message = (
-                "处理结果暂时无法确认，当前无法确认部署请求是否发送；请勿重复审批。"
-            )
+            # must not inherit wording that claims a deployment was sent. The
+            # lead is chosen from the TRUSTED source command, never from the
+            # mere presence of a deployment-post outcome.
+            try:
+                reply_outcome_message = await self._uncertain_reply_lead_for_source(
+                    repo, pr_number, comment_id, {}, "",
+                )
+            except Exception:
+                reply_outcome_message = (
+                    "这条命令的处理结果暂时无法确认。系统不会重复执行这条命令；"
+                    "请以 PR Summary 当前显示的状态为准。"
+                )
         self._record_command_reply_outcome(
             repo, pr_number, comment_id, result=effective_result,
             topic=topic, message=reply_outcome_message,
@@ -17037,16 +18109,19 @@ class DeployController:
         has_current_head_state = (
             isinstance(state, dict) and state.get("head_sha") == head
         )
-        deployment_post_outcome = self._deployment_post_outcome_for_command(
-            state, head, comment_id,
-        )
-        uncertain_reply_lead = {
-            "confirmed_sent": "部署请求已确认发送，实际运行结果尚待确认；请勿重复审批。",
-            "attempted_unknown": "已尝试发送部署请求，但是否送达尚无法确认；请勿重复审批。",
-        }.get(
-            deployment_post_outcome,
-            "这条命令的处理结果暂时无法确认，当前无法确认部署请求是否发送；请勿重复审批。",
-        )
+        # Choose the uncertain lead from the trusted source command. A
+        # request_deploy save can never read as a sent deployment; only a
+        # genuine approve_deploy inherits the deployment-post safety wording.
+        if effective_result == "uncertain":
+            try:
+                uncertain_reply_lead = await self._uncertain_reply_lead_for_source(
+                    repo, pr_number, comment_id, state, head,
+                )
+            except Exception:
+                uncertain_reply_lead = (
+                    "这条命令的处理结果暂时无法确认。系统不会重复执行这条命令；"
+                    "请以 PR Summary 当前显示的状态为准。"
+                )
         if has_current_head_state:
             round_id = round_id_for_state(state)
         else:
@@ -17598,9 +18673,9 @@ class DeployController:
             return False
         api_base = self.config.github_api_url.rstrip("/")
         expected_issue_url = f"{api_base}/repos/{repo}/issues/{pr_number}"
-        expected_comment_url = f"{api_base}/repos/{repo}/issues/comments/{comment_id}"
+        source_comment_url = f"{api_base}/repos/{repo}/issues/comments/{comment_id}"
         if (not isinstance(origin, dict) or origin.get("id") != comment_id
-                or origin.get("url") != expected_comment_url
+                or origin.get("url") != source_comment_url
                 or origin.get("issue_url") != expected_issue_url
                 or not isinstance(comments, list)):
             return False
@@ -17635,12 +18710,26 @@ class DeployController:
         marker = "<!-- deploy-approval-reply-to-comment:" + str(comment_id) + " -->"
         result_marker = f"<!-- deploy-approval-result:{result} -->"
 
+        progress_phrases = (
+            "正在检查部署条件",
+            "预检已通过，正在准备部署请求",
+            "部署条件已通过，正在准备发送部署请求",
+            "部署 post 已发送，正在确认运行镜像",
+            "正在核对结果，请勿重复审批",
+            "尚未发送部署 post",
+        )
+
         def delivered(items) -> bool:
             if not isinstance(items, list):
                 return False
             return any(
                 isinstance(item, dict)
                 and isinstance(item.get("body"), str)
+                and not any(
+                    phrase
+                    in re.sub(r"<!--.*?-->", "", item["body"], flags=re.DOTALL).casefold()
+                    for phrase in progress_phrases
+                )
                 and marker in item["body"]
                 and result_marker in item["body"]
                 and self.proxy.is_bot_comment(item)
@@ -18601,6 +19690,160 @@ class DeployController:
                     (alias, value) for value in affected_ids - verified_ids
                 )
         return unavailable
+
+    def _drift_rejection_lines(
+        self, state: dict, *, accepted: bool = False,
+        drift_checks: list[dict] | None = None,
+        identity_checks: list[dict] | None = None,
+        network_unavailable: set[tuple[str, str]] | None = None,
+        drift_commands: list[str] | None = None,
+        repo: str = "",
+    ) -> str:
+        """Return the unified drift/identity rejection block for guidance replies.
+
+        One canonical layout: a single header, drift detail and owner lines,
+        verified re-approval commands, and a final note pointing at
+        ``/deploy_status``. The caller only supplies the pre-filtered check
+        sets and commands; the renderer never emits duplicate wording.
+        """
+        drift_checks = (
+            drift_checks if drift_checks is not None
+            else self._confirmed_runtime_drift(state)
+        )
+        identity_checks = (
+            identity_checks if identity_checks is not None
+            else self._runtime_identity_unconfirmed(state)
+        )
+        # Split network-unavailable bindings off first so they can still be
+        # rendered historically after the live drift scan empties out; do
+        # not drop them into the current-check list.
+        network_unavailable = (
+            network_unavailable if network_unavailable is not None else set()
+        )
+        current_drift_checks = [
+            check for check in drift_checks
+            if (str(check.get("machine", "") or ""),
+                str(check.get("component_id", "") or ""))
+            not in network_unavailable
+        ]
+        network_unavailable_checks = [
+            check for check in drift_checks
+            if (str(check.get("machine", "") or ""),
+                str(check.get("component_id", "") or ""))
+            in network_unavailable
+        ]
+        drift_checks = current_drift_checks
+        # A machine/component pair that already has a drift check must not
+        # also be listed as an identity-only check.
+        drift_bindings = {
+            (str(check.get("machine", "") or ""),
+             str(check.get("component_id", "") or ""))
+            for check in drift_checks
+        }
+        identity_checks = [
+            check for check in identity_checks
+            if (str(check.get("machine", "") or ""),
+                str(check.get("component_id", "") or ""))
+            not in drift_bindings
+        ]
+        # Historical network-unavailable bindings render BEFORE the empty
+        # check, and only when the live drift scan adds nothing: a previous
+        # drift record plus a currently unreachable machine must still show
+        # the historical approved/running image and the current inability
+        # reason; mixed scenarios render both below.
+        if not drift_checks and network_unavailable_checks:
+            historical_details = self._runtime_mismatch_detail_lines(
+                state, network_unavailable_checks, historical=True,
+            )
+            return (
+                "上次检查曾确认运行镜像与批准镜像不同：\n"
+                + "\n".join(historical_details)
+                + "\n当前设备网络暂时不可达，无法读取现在的运行镜像；"
+                "这次没有重新确认镜像差异。\n"
+                "如需查询机器状态，执行：\n"
+                "`/deploy_status`\n"
+                "网络恢复后会重新检查。"
+            )
+        if not drift_checks and not identity_checks:
+            return ""
+
+        accepted_prefix = "验收已通过，但" if accepted else ""
+        block_note = (
+            "确认镜像一致前不能记录新的验收结果或合并。"
+            if accepted else
+            "确认镜像一致前不能申请验收、记录验收结果或合并。"
+        )
+        if drift_checks:
+            owner_lines = self._runtime_drift_owner_lines(
+                drift_checks, repo or "",
+            )
+            if drift_commands:
+                details = self._runtime_mismatch_detail_lines(
+                    state, drift_checks,
+                    historical=False,
+                )
+                if network_unavailable_checks:
+                    details.extend(self._runtime_mismatch_detail_lines(
+                        state, network_unavailable_checks, historical=True,
+                    ))
+                network_note = (
+                    "部分机器当前网络不可达，其下方镜像内容是上次确认记录；"
+                    "当前状态需要网络恢复后再检查。\n"
+                    if network_unavailable_checks else ""
+                )
+                return (
+                    f"{accepted_prefix}最近的检查记录显示运行镜像与批准镜像不一致，需要重新部署。\n"
+                    f"{network_note}"
+                    + "\n".join(details) + "\n"
+                    + ("\n".join(owner_lines) + "\n" if owner_lines else "")
+                    + "可以直接按当前验证过的机器 IP 执行重新审批命令：\n"
+                    + "\n".join(f"`{command}`" for command in drift_commands)
+                    + "\n申请部署是可选步骤，不是审批前提；如需申请，由 PR 作者执行：\n"
+                    + "`/request_deploy`\n"
+                    + f"{block_note}\n"
+                    + "如需查询进度，执行：\n"
+                    + "`/deploy_status`"
+                )
+            detail_lines = self._runtime_mismatch_detail_lines(
+                state, drift_checks,
+                historical=False,
+            )
+            if network_unavailable_checks:
+                detail_lines.extend(self._runtime_mismatch_detail_lines(
+                    state, network_unavailable_checks, historical=True,
+                ))
+            detail_text = "\n".join(dict.fromkeys(detail_lines))
+            return (
+                f"{accepted_prefix}最近的检查记录显示运行镜像与批准镜像不一致，"
+                "但当前没有通过实时验证的重新审批地址。\n"
+                + f"{detail_text}\n"
+                + ("\n".join(owner_lines) + "\n" if owner_lines else "")
+                + "当前没有通过仓库授权、设备身份和 Agent Core 验证的可用地址，"
+                "暂时不能生成重新审批命令。\n"
+                "申请部署是可选步骤，不是审批前提；如需申请，由 PR 作者执行：\n"
+                "`/request_deploy`\n"
+                + f"{block_note}\n"
+                + "如需查询机器状态，执行：\n"
+                "`/deploy_status`"
+            )
+
+        if identity_checks:
+            if drift_commands:
+                return (
+                    "历史部署的设备身份无法确认，需要先按当前授权并验证的地址重新确认。\n"
+                    "可执行的重新确认命令：\n"
+                    + "\n".join(f"`{command}`" for command in drift_commands)
+                    + "\n如需查询进度，执行：\n"
+                    + "`/deploy_status`"
+                )
+            return (
+                "历史部署的设备身份无法确认，需要先按当前授权并验证的地址重新确认。\n"
+                "当前没有通过授权和设备验证的可用地址。\n"
+                "如需查询状态，执行：\n"
+                "`/deploy_status`"
+            )
+
+        return ""
 
     async def _reverify_expired_machine_snapshot_for_reply(
         self, repo: str, pr_number: int, comment_id: int, state: dict | None,
@@ -19573,6 +20816,64 @@ class DeployController:
         }
 
     @staticmethod
+    def _rejected_qa_present(body: str, result: str) -> bool:
+        """Validate the real QA metadata bound to a rejected reply.
+
+        A rejected terminal reply must carry the real QA block the Watcher's
+        final-result protocol requires: exactly ONE qa marker, a JSON-parsable
+        QA dict (status, error, 40-hex head, string labels, and
+        next_commands matching the visible commands, with the unique status
+        label matching the qa status), and nothing else to validate for
+        accepted/uncertain replies. Without it the rejection is not a trusted
+        terminal answer and must stay unconfirmed.
+        """
+        if result != "rejected":
+            return True
+        if not isinstance(body, str):
+            return False
+        qa_markers = re.findall(
+            r"<!--\s*deploy-approval-qa:(.*?)\s*-->", body, flags=re.DOTALL)
+        # Exactly one qa marker — matching the Watcher's single-marker rule.
+        if len(qa_markers) != 1:
+            return False
+        try:
+            qa = json.loads(qa_markers[0])
+        except (TypeError, ValueError):
+            return False
+        if (not isinstance(qa, dict)
+                or not isinstance(qa.get("status"), str)
+                or not isinstance(qa.get("error"), str)
+                or not qa["error"].strip()
+                or not isinstance(qa.get("head"), str)
+                or re.fullmatch(r"[0-9a-f]{40}", qa["head"]) is None
+                or not isinstance(qa.get("labels"), list)
+                or any(not isinstance(label, str) for label in qa["labels"])
+                or not isinstance(qa.get("next_commands"), list)
+                or any(not isinstance(command, str)
+                       for command in qa["next_commands"])):
+            return False
+        qa_status = qa["status"].strip()
+        if qa_status.casefold().startswith("status:"):
+            qa_status = qa_status.split(":", 1)[1].strip()
+        status_labels = [
+            label for label in qa["labels"]
+            if label.startswith("status:")]
+        # The status label must be exactly one allowed canonical label and
+        # match the qa status.
+        if (len(status_labels) != 1
+                or status_labels[0] not in _ALLOWED_STATUS_LABELS
+                or qa_status.casefold()
+                != status_labels[0].split(":", 1)[1].strip().casefold()):
+            return False
+        visible_body = re.sub(r"<!--.*?-->", "", body, flags=re.DOTALL)
+        visible_commands = DeployController._visible_command_lines(visible_body)
+        if not isinstance(visible_commands, list):
+            return False
+        visible_commands = [item for item in visible_commands
+                            if isinstance(item, str)]
+        return qa["next_commands"] == visible_commands
+
+    @staticmethod
     def _is_test_only_pr(pr: dict | None) -> bool:
         title = pr.get("title", "") if isinstance(pr, dict) else ""
         return isinstance(title, str) and "[TEST ONLY]" in title.upper()
@@ -20459,32 +21760,23 @@ class DeployController:
             return confirmation or guidance
 
         async def confirmed_runtime_exception_guidance(
-            *, accepted: bool, include_identity: bool = True,
+            *, accepted: bool = False, include_identity: bool = True,
         ) -> str:
             """Explain confirmed drift using current safe IPs and image details."""
             nonlocal machine_projection_version
+            previous_cache_key_count = len(cache_validation_keys)
             drift_checks = self._confirmed_runtime_drift(state)
             identity_checks = (
                 self._runtime_identity_unconfirmed(state) if include_identity else []
             )
-            unconfirmed_bindings = {
-                (str(check.get("machine", "") or ""),
-                 str(check.get("component_id", "") or ""))
-                for check in self._runtime_identity_unconfirmed(state)
-                if isinstance(check, dict)
-            }
-            drift_checks = [
-                check for check in drift_checks
-                if (str(check.get("machine", "") or ""),
-                    str(check.get("component_id", "") or ""))
-                not in unconfirmed_bindings
-            ]
-            if not drift_checks and not identity_checks:
-                return ""
-            previous_cache_key_count = len(cache_validation_keys)
+            if not cache_only:
+                try:
+                    machine_projection_version = self._machine_projection_version(repo)
+                except Exception:
+                    machine_projection_version = ""
+            drift_commands: list[str] = []
             try:
-                machine_projection_version = self._machine_projection_version(repo)
-                commands = list(dict.fromkeys(
+                drift_commands = list(dict.fromkeys(
                     await self._runtime_drift_command_lines(
                         state, repo, pr_number=pr_number,
                         allow_live_probe=not cache_only,
@@ -20493,9 +21785,7 @@ class DeployController:
                     ),
                 ))
             except Exception:
-                machine_projection_version = ""
-                commands = []
-
+                drift_commands = []
             checked_groups = [
                 groups for key in cache_validation_keys[previous_cache_key_count:]
                 if (groups := self._cached_machine_adaptation(key)) is not None
@@ -20503,91 +21793,13 @@ class DeployController:
             network_unavailable = self._runtime_network_unavailable_bindings(
                 [group for groups in checked_groups for group in groups],
             )
-            network_unavailable_checks = [
-                check for check in drift_checks
-                if (str(check.get("machine", "") or ""),
-                    str(check.get("component_id", "") or ""))
-                in network_unavailable
-            ]
-            drift_checks = [
-                check for check in drift_checks
-                if (str(check.get("machine", "") or ""),
-                    str(check.get("component_id", "") or ""))
-                not in network_unavailable
-            ]
-            if not drift_checks and network_unavailable_checks:
-                historical_details = self._runtime_mismatch_detail_lines(
-                    state, network_unavailable_checks, historical=True,
-                )
-                return (
-                    "上次检查曾确认运行镜像与批准镜像不同：\n"
-                    + "\n".join(historical_details)
-                    + "\n当前设备网络暂时不可达，无法读取现在的运行镜像；"
-                    "这次没有重新确认镜像差异。\n"
-                    "如需查询机器状态，执行：\n"
-                    "`/deploy_status`\n"
-                    "网络恢复后会重新检查。"
-                )
-
-            accepted_prefix = "验收已通过，但" if accepted else ""
-            block_note = (
-                "确认镜像一致前不能记录新的验收结果或合并。"
-                if accepted else
-                "确认镜像一致前不能申请验收、记录验收结果或合并。"
-            )
-            if drift_checks:
-                owner_lines = self._runtime_drift_owner_lines(drift_checks, repo)
-                detail_lines = self._runtime_mismatch_detail_lines(state, drift_checks)
-                detail_text = "\n".join(detail_lines)
-                if commands:
-                    details = self._runtime_mismatch_detail_lines(
-                        state, drift_checks, historical=bool(network_unavailable_checks),
-                    )
-                    network_note = (
-                        "部分机器当前网络不可达，其下方镜像内容是上次确认记录；"
-                        "当前状态需要网络恢复后再检查。\n"
-                        if network_unavailable_checks else ""
-                    )
-                    detail_text = "\n".join(details)
-                    return (
-                        f"{accepted_prefix}最近的检查记录显示运行镜像与批准镜像不一致，需要重新部署。\n"
-                        f"{network_note}{detail_text}\n"
-                        + ("\n".join(owner_lines) + "\n" if owner_lines else "")
-                        + "请按当前验证过的机器 IP 直接执行重新审批命令：\n"
-                        + "\n".join(f"`{command}`" for command in commands)
-                        + "\n申请部署是可选步骤，不是审批前提；如需申请，由 PR 作者执行：\n"
-                        + "`/request_deploy`\n"
-                        + f"{block_note}\n"
-                        + "如需查询进度，执行：\n"
-                        + "`/deploy_status`"
-                    )
-                return (
-                    f"{accepted_prefix}最近的检查记录显示运行镜像与批准镜像不一致，需要重新部署，"
-                    "但当前没有通过实时验证的重新审批地址。\n"
-                    f"{detail_text}\n"
-                    + ("\n".join(owner_lines) + "\n" if owner_lines else "")
-                    + "当前没有通过仓库授权、设备身份和 Agent Core 验证的可用地址，"
-                    "暂时不能生成重新审批命令。\n"
-                    "申请部署是可选步骤，不是审批前提；如需申请，由 PR 作者执行：\n"
-                    "`/request_deploy`\n"
-                    + f"{block_note}\n"
-                    + "如需查询机器状态，执行：\n"
-                    "`/deploy_status`"
-                )
-
-            if commands:
-                return (
-                    f"{accepted_prefix}历史部署的设备身份无法确认，需要先按当前授权并验证的地址重新确认。\n"
-                    "可执行的重新确认命令：\n"
-                    + "\n".join(f"`{command}`" for command in commands)
-                    + "\n如需查询进度，执行：\n"
-                    + "`/deploy_status`"
-                )
-            return (
-                f"{accepted_prefix}历史部署的设备身份无法确认，需要重新确认；"
-                "当前没有通过授权和设备验证的可用地址。\n"
-                "如需查询状态，执行：\n"
-                "`/deploy_status`"
+            return self._drift_rejection_lines(
+                state, accepted=accepted,
+                drift_checks=drift_checks,
+                identity_checks=identity_checks,
+                network_unavailable=network_unavailable,
+                drift_commands=drift_commands,
+                repo=repo,
             )
 
         try:
@@ -21066,7 +22278,9 @@ class DeployController:
                         machine_projection_version = ""
                         drift_commands = []
                     checked_groups = [
-                        groups for key in cache_validation_keys[previous_cache_key_count:]
+                        groups for key in cache_validation_keys[
+                            previous_cache_key_count:
+                        ]
                         if (groups := self._cached_machine_adaptation(key)) is not None
                     ]
                     network_unavailable = self._runtime_network_unavailable_bindings(
@@ -21086,59 +22300,22 @@ class DeployController:
                     ]
                     if not mismatch_checks and network_unavailable_checks:
                         confirmation = await confirm_machine_guidance()
-                        historical_details = self._runtime_mismatch_detail_lines(
-                            state, network_unavailable_checks, historical=True,
+                        return confirmation or self._drift_rejection_lines(
+                            state, accepted=False,
+                            drift_checks=mismatch_checks + network_unavailable_checks,
+                            network_unavailable=network_unavailable,
+                            drift_commands=drift_commands,
+                            repo=repo,
                         )
-                        return confirmation or (
-                            "上次检查曾确认运行镜像与批准镜像不同：\n"
-                            + "\n".join(historical_details)
-                            + "\n当前设备网络暂时不可达，无法读取现在的运行镜像；"
-                            "这次没有重新确认镜像差异。\n"
-                            "如需查询机器状态，执行：\n"
-                            "`/deploy_status`\n"
-                            "网络恢复后会重新检查。"
-                        )
-                    mismatch_details = self._runtime_mismatch_detail_lines(
-                        state, mismatch_checks,
-                        historical=bool(network_unavailable_checks),
+                    if (confirmation := await confirm_machine_guidance()):
+                        return confirmation
+                    return self._drift_rejection_lines(
+                        state, accepted=False,
+                        drift_checks=mismatch_checks + network_unavailable_checks,
+                        network_unavailable=network_unavailable,
+                        drift_commands=drift_commands,
+                        repo=repo,
                     )
-                    if network_unavailable_checks:
-                        mismatch_details.extend(self._runtime_mismatch_detail_lines(
-                            state, network_unavailable_checks, historical=True,
-                        ))
-                    detail_text = "\n".join(dict.fromkeys(mismatch_details))
-                    owner_text = "\n".join(
-                        self._runtime_drift_owner_lines(mismatch_checks, repo)
-                    )
-                    if drift_commands:
-                        guidance = (
-                            "最近的检查记录显示运行镜像与本轮批准镜像不一致，需要重新部署。\n"
-                            + f"{detail_text}\n"
-                            + (f"{owner_text}\n" if owner_text else "")
-                            + ("部分机器当前网络不可达，无法确认其现在的运行镜像。\n"
-                               if network_unavailable_checks else "")
-                            + "可以直接按当前验证过的机器 IP 执行重新审批命令：\n"
-                            + "\n".join(
-                                f"{tick}{command}{tick}" for command in drift_commands
-                            )
-                            + f"\n申请部署是可选步骤，不是审批前提；如需申请，由 PR 作者执行：\n{tick}/request_deploy{tick}"
-                            + "\n确认镜像一致前不能申请验收、记录验收结果或合并。"
-                            + f"\n如需查询进度，执行：\n{tick}/deploy_status{tick}"
-                        )
-                    else:
-                        guidance = (
-                            "最近的检查记录显示运行镜像与本轮批准镜像不一致，但当前没有通过仓库授权、"
-                            "设备身份和 Agent Core 验证的可用机器 IP，暂时不能生成重新审批命令。\n"
-                            f"{detail_text}\n"
-                            + (f"{owner_text}\n" if owner_text else "")
-                            + "申请部署是可选步骤，不是审批前提；如需申请，由 PR 作者执行：\n"
-                            f"{tick}/request_deploy{tick}\n"
-                            "确认镜像一致前不能申请验收、记录验收结果或合并。\n"
-                            "如需查询机器状态，执行：\n"
-                            f"{tick}/deploy_status{tick}"
-                        )
-                    confirmation = await confirm_machine_guidance()
-                    return confirmation or guidance
                 identity_checks = self._runtime_identity_unconfirmed(state)
                 if identity_checks:
                     confirmation = await confirm_machine_guidance()
@@ -25318,24 +26495,30 @@ class DeployController:
             return None
         return comment
 
-    async def _revalidate_request_deploy_comment(
+    async def _revalidate_request_deploy_comment_status(
         self, repo: str, pr_number: int, comment_id: int,
         expected_author_id: str,
-    ) -> dict | None:
-        """Re-read the exact PR-author request before creating a drift round."""
+    ) -> tuple[str, dict | None]:
+        """Validate the exact PR-author request, distinguishing read failure.
+
+        Returns ``("read_failed", None)`` when GitHub could not be read at all.
+        A read failure must be treated as an UNKNOWN outcome by callers: it is
+        not proof that the request became invalid, and it must never be reported
+        to the developer as "the application was not created".
+        """
         try:
             comment = await self.proxy.get_comment(repo, comment_id)
         except Exception:
-            return None
+            return "read_failed", None
         if (not isinstance(comment, dict) or type(comment_id) is not int
                 or comment_id <= 0 or type(comment.get("id")) is not int
                 or comment.get("id") != comment_id):
-            return None
+            return "invalid", None
         user = comment.get("user")
         if (not isinstance(user, dict)
                 or str(user.get("id") or "") != expected_author_id
                 or self.proxy.is_bot_comment(comment)):
-            return None
+            return "invalid", None
         created_at = comment.get("created_at")
         if (not isinstance(created_at, str)
                 or comment.get("updated_at") != created_at
@@ -25345,13 +26528,25 @@ class DeployController:
                 or comment.get("issue_url") != (
                     f"{self.config.github_api_url.rstrip('/')}/repos/{repo}/issues/{pr_number}"
                 )):
-            return None
+            return "invalid", None
         body = comment.get("body")
         if not isinstance(body, str):
-            return None
+            return "invalid", None
         from .commands import parse_command
         parsed = parse_command(body)
-        return comment if parsed and parsed.kind == "request_deploy" else None
+        if not (parsed and parsed.kind == "request_deploy"):
+            return "invalid", None
+        return "valid", comment
+
+    async def _revalidate_request_deploy_comment(
+        self, repo: str, pr_number: int, comment_id: int,
+        expected_author_id: str,
+    ) -> dict | None:
+        """Re-read the exact PR-author request before creating a drift round."""
+        status, comment = await self._revalidate_request_deploy_comment_status(
+            repo, pr_number, comment_id, expected_author_id,
+        )
+        return comment if status == "valid" else None
 
     async def _revalidate_hidden_state(
         self,

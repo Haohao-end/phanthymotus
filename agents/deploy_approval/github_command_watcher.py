@@ -130,7 +130,6 @@ _REJECTION_CODES = {
     "target_unsupported": "machine_incompatible",
     "platform_mismatch": "machine_incompatible",
     "head_changed": "head_changed",
-    "stale_head": "head_changed",
     "round_changed": "head_changed",
     "pr_closed": "pr_closed",
     "pr_not_open": "pr_closed",
@@ -280,6 +279,11 @@ class GitHubCommandWatcher:
         self._draft_label_attempts: dict[tuple[str, int], int] = {}
         self._draft_label_retry_after: dict[tuple[str, int], float] = {}
         self._ordinary_pr_scan_retries: dict[tuple[str, int], dict] = {}
+        # Bounded backoff for request_deploy notice recovery. A committed
+        # application whose owner-notice state cannot be confirmed must be
+        # re-verified, but not by hammering GitHub every poll and not by
+        # blocking other PRs. Keyed by (repo, pr, source comment).
+        self._request_deploy_recovery_retry: dict[tuple[str, int, int], dict] = {}
         # Scheduling hints only. Selected PRs still pass through fresh
         # authorization, HEAD, cursor, and compare-and-swap checks.
         self._pr_reconcile_cache: dict[tuple[str, int], dict] = {}
@@ -3006,7 +3010,13 @@ class GitHubCommandWatcher:
         """Confirm the Service's final result bound to the source comment ID."""
         key = (repo, pr_number, comment_id)
         cached = self._confirmed_command_results.get(key)
-        if cached in {"accepted", "rejected", "uncertain"}:
+        if cached in {"accepted", "rejected"}:
+            # A terminal outcome is durable: re-confirming it costs nothing,
+            # and the watcher consumes the source on a confirmed terminal
+            # result. An uncertain outcome is NOT a terminal outcome: a
+            # request_deploy stays re-dispatchable until its guarded write is
+            # either committed or truthfully rejected, so it is never cached
+            # and the source is never consumed on uncertainty alone.
             return cached
         if comments is None:
             try:
@@ -3091,7 +3101,8 @@ class GitHubCommandWatcher:
                                 if isinstance(item, str)]
             if qa["next_commands"] != visible_commands:
                 return None
-        self._confirmed_command_results[key] = result
+        if result in {"accepted", "rejected"}:
+            self._confirmed_command_results[key] = result
         while len(self._confirmed_command_results) > RECENT_COMMAND_NOTICE_MAX:
             self._confirmed_command_results.pop(
                 next(iter(self._confirmed_command_results)),
@@ -3171,6 +3182,19 @@ class GitHubCommandWatcher:
         result = await self._read_final_command_result(repo, pr_number, comment_id)
         if result is None:
             return False
+        if result == "uncertain":
+            # Uncertain is not terminal. A ``request_deploy`` must stay
+            # re-dispatchable and its source must stay below the cursor: it
+            # is never consumed on uncertainty alone, only on a confirmed
+            # accepted or rejected final result. An ``approve_deploy`` (and
+            # other commands) keep their original safe behavior: the source
+            # is consumed so the uncertain result is never re-sent. When the
+            # original command cannot be read, no type is guessed — the
+            # conservative default keeps the source below the cursor.
+            kind = await self._source_command_kind(repo, pr_number, comment_id)
+            if kind in {"", "request_deploy"}:
+                return False
+            return await self._consume_comment_cursor(repo, pr_number, comment_id)
         consumed = await self._consume_comment_cursor(repo, pr_number, comment_id)
         self._finish_recent_command(
             repo, pr_number, comment_id,
@@ -3178,6 +3202,429 @@ class GitHubCommandWatcher:
             retryable=not consumed,
         )
         return consumed
+
+    async def _bot_reply_masks_unresolved_source(
+        self, repo, pr_number, bot_comment, state, bot_comment_id: int,
+        comments=None,
+    ) -> bool:
+        """True when advancing to ``bot_comment_id`` would skip unmet work.
+
+        Any bot comment (our own reply, a history archive, an informational
+        notice) normally only needs its cursor advanced so the same history is
+        not re-scanned forever. But when an EARLIER source command in
+        ``(cursor, bot_comment_id)`` still has no confirmed terminal result,
+        advancing to the bot comment id would move the cursor past that source
+        and silently retire it. Detect that case so the caller can refuse the
+        advance and let the lower-id source be retried first.
+
+        The scan deliberately covers the whole interval, not only the source a
+        reply marker points at: a reply bound to comment A can sit above an
+        unrelated unresolved command B that was posted in between, and B must
+        not be skipped either.
+        """
+        if not isinstance(bot_comment, dict):
+            return False
+        if isinstance(state, dict):
+            cursor = state.get("last_processed_comment_id", 0)
+        else:
+            cursor = 0
+        if type(cursor) is not int or cursor < 0:
+            # No trustworthy cursor: do not block an advance we cannot judge.
+            return False
+        if bot_comment_id <= cursor:
+            return False
+        snapshot = comments
+        if not isinstance(snapshot, list):
+            try:
+                snapshot = await self.proxy.get_issue_comments(repo, pr_number)
+            except Exception:
+                # A read failure means we cannot prove the interval is clear.
+                # Treat the unresolved state as blocking: never let the cursor
+                # jump over sources we failed to inspect.
+                return True
+            if not isinstance(snapshot, list):
+                return True
+        for item in snapshot:
+            if not isinstance(item, dict):
+                continue
+            source_id = item.get("id")
+            if (type(source_id) is not int or source_id <= cursor
+                    or source_id >= bot_comment_id):
+                continue
+            if self.proxy.is_bot_comment(item):
+                continue
+            if self._is_trusted_review_completion(item):
+                # A trusted Review Completion is not a developer command; it is
+                # handled by reconcile and must not pin the cursor.
+                continue
+            body = item.get("body")
+            if not isinstance(body, str) or not body.strip():
+                continue
+            try:
+                parsed = commands_mod.parse_command(body, comment_id=source_id)
+            except Exception:
+                continue
+            if not parsed.is_command:
+                continue
+            confirmed = await self._read_final_command_result(
+                repo, pr_number, source_id, comments=snapshot,
+            )
+            kind = _command_kind(parsed)
+            if (confirmed is None
+                    and self._has_bound_reply(snapshot, source_id, self.proxy)):
+                # A source-bound bot reply exists even though its result marker
+                # could not be parsed (for example a truncated or malformed
+                # result block). That is NOT a confirmed terminal answer: the
+                # command still owes a well-formed final result. Refuse the
+                # advance UNLESS the durable state already records this exact
+                # command as completed — then its work is provably done and the
+                # malformed reply must not pin the cursor (and starve newer
+                # commands) forever.
+                command = state.get("command") if isinstance(state, dict) else None
+                source_completed = (
+                    isinstance(command, dict)
+                    and command.get("comment_id") == source_id
+                    and command.get("kind") == kind
+                    and command.get("phase") == "completed"
+                )
+                if not source_completed:
+                    return True
+                continue
+            if confirmed in {"accepted", "rejected"}:
+                # The source already reached a terminal result; it does not owe
+                # work and must not pin the cursor below this bot comment.
+                continue
+            # Reuse the kind from the body already parsed above instead of a
+            # second GitHub read: a transient read failure would otherwise turn
+            # the kind into "" and wrongly pin the cursor.
+            if kind != "request_deploy":
+                if confirmed == "uncertain":
+                    # For every non-redispatchable command (notably
+                    # approve_deploy) the recorded ``uncertain`` notice IS the
+                    # final answer, so it must not pin the cursor forever.
+                    continue
+                # Otherwise the source still needs its single final notice;
+                # refuse the advance and let recovery finish it.
+                return True
+            # request_deploy: a COMMITTED application (the persisted round's
+            # command IS this source and completed) is recovered by the
+            # behind-cursor persisted branch, which delivers the idempotent
+            # owner notice without needing the cursor kept low. Pinning the
+            # cursor on it — notably when a legacy "uncertain" marker sits on
+            # the source and can never be replaced — would block forever. An
+            # UNCOMMITTED application was never saved, so it must be
+            # re-dispatched under the service guards and must not be skipped.
+            command = state.get("command") if isinstance(state, dict) else None
+            committed = (
+                isinstance(command, dict)
+                and command.get("comment_id") == source_id
+                and command.get("kind") == "request_deploy"
+                and command.get("phase") == "completed"
+            )
+            if committed:
+                continue
+            return True
+        return False
+
+    @staticmethod
+    def _has_bound_reply(comments, comment_id: int, proxy=None) -> bool:
+        """Whether any trusted bot comment carries this source's reply marker."""
+        marker_re = re.compile(
+            r"<!--\s*deploy-approval-reply-to-comment:(\d+)\s*-->"
+        )
+        for item in comments if isinstance(comments, list) else []:
+            if not isinstance(item, dict) or not isinstance(item.get("body"), str):
+                continue
+            if proxy is not None and not proxy.is_bot_comment(item):
+                continue
+            if str(comment_id) not in marker_re.findall(item["body"]):
+                continue
+            # A progress reply is not a final answer; ignore it.
+            if GitHubCommandWatcher._is_progress_reply_body(item["body"]):
+                continue
+            return True
+        return False
+
+    async def _source_command_kind(self, repo, pr_number, comment_id) -> str:
+        """Trusted kind of the original source command, read from GitHub.
+
+        Used to distinguish command recovery policy: an ``approve_deploy`` may
+        already have POSTed and must never be re-dispatched, while a
+        ``request_deploy`` is a lifecycle-only application that can be safely
+        re-applied under its existing CAS/HEAD/authorization guards.
+        """
+        try:
+            origin = await self.proxy.get_comment(repo, comment_id)
+        except Exception:
+            return ""
+        body = origin.get("body") if isinstance(origin, dict) else ""
+        if not isinstance(body, str) or not body.strip():
+            return ""
+        try:
+            parsed = commands_mod.parse_command(body, comment_id=comment_id)
+        except Exception:
+            return ""
+        if parsed is None:
+            return ""
+        kind = _command_kind(parsed)
+        return "" if kind == "unknown" else kind
+
+    async def _source_request_deploy_valid(
+        self, repo, pr_number, comment_id,
+    ) -> str:
+        """Whether the original source command still authorizes a re-dispatch.
+
+        Returns ``"valid"``, ``"invalid"`` or ``"read_failed"``. A read failure
+        is never treated as invalid: neither state can prove the write did or
+        did not land, so the caller must keep verifying only.
+
+        Authority is proven the same strict way the service validates a fresh
+        request_deploy: the comment URL must be exactly the API URL for this
+        repo+comment, the issue URL exactly the API URL for this repo+PR, the
+        author ID must match and be a real user (not a bot), and the body must
+        be an unedited, parseable ``request_deploy`` of the accepted form.
+        PR ownership is NEVER inferred from a URL suffix.
+        """
+        try:
+            origin = await self.proxy.get_comment(repo, comment_id)
+        except Exception:
+            return "read_failed"
+        if not isinstance(origin, dict):
+            return "read_failed"
+        if origin.get("id") != comment_id:
+            return "invalid"
+        user = origin.get("user") or {}
+        author_id = user.get("id")
+        if (not isinstance(author_id, int) or author_id <= 0
+                or isinstance(author_id, bool)
+                or not isinstance(user.get("id"), int)
+                or user.get("id") != author_id):
+            return "invalid"
+        # The command must come from the REAL PR author, not any random
+        # positive user id. Cross-check against the PR's own author.
+        try:
+            pr = await self.proxy.get_pr(repo, pr_number)
+        except Exception:
+            return "read_failed"
+        if (not isinstance(pr, dict)
+                or not isinstance(pr.get("user"), dict)
+                or pr.get("user").get("id") != author_id):
+            return "invalid"
+        body = origin.get("body")
+        if not isinstance(body, str) or not body.strip():
+            return "invalid"
+        if not isinstance(origin.get("url"), str) or not origin.get("issue_url"):
+            return "invalid"
+        api_base = self.config.github_api_url.rstrip("/")
+        if origin.get("url") != f"{api_base}/repos/{repo}/issues/comments/{comment_id}":
+            return "invalid"
+        if origin.get("issue_url") != f"{api_base}/repos/{repo}/issues/{pr_number}":
+            return "invalid"
+        created_at = origin.get("created_at")
+        if not isinstance(created_at, str) or origin.get("updated_at") != created_at:
+            # An edited command no longer matches what the developer issued.
+            return "invalid"
+        if self.proxy.is_bot_comment(origin):
+            return "invalid"
+        try:
+            parsed = commands_mod.parse_command(body, comment_id=comment_id)
+        except Exception:
+            return "invalid"
+        if parsed is None or _command_kind(parsed) != "request_deploy":
+            return "invalid"
+        return "valid"
+
+    async def _original_round_commits(self, repo, pr_number, comment_id) -> str:
+        """Whether the original round bound to this source command is committed.
+
+        Proof comes ONLY from the immutable round archive (evidence kind
+        "round") that the watcher's trusted commit recorded: the round's
+        snapshot carries the ORIGINAL execution HEAD, a round_id binding the
+        comment to that HEAD, and a completed command. The current PR HEAD and
+        the current hidden state are never consulted, so the check survives
+        restarts and head transitions. An incomplete or unreadable archive is
+        never treated as proof the application was not submitted: read
+        failures stay ``read_failed``, and a missing archive means no trusted
+        original binding exists.
+        """
+        try:
+            from .evidence_models import round_id_for_state
+            records = await self.proxy.read_evidence_records(repo, pr_number)
+        except Exception:
+            return "read_failed"
+        if not isinstance(records, list):
+            return "read_failed"
+        seen_corrupted = False
+        seen_legal_round = False
+        for record in records:
+            # A malformed envelope cannot be inspected at all. It proves an
+            # archive existed but cannot be trusted, so it is neither proof
+            # of commitment nor proof of absence.
+            if not isinstance(record, dict):
+                seen_corrupted = True
+                continue
+            # A non-round evidence record (operation/attachment) is legal and
+            # authoritative in its own right, but it is not a round archive:
+            # it is never corrupted, and it is never evidence of absence
+            # either. The round check comes AFTER this so a legal non-round
+            # record can never block or corrupt the round scan.
+            kind = record.get("kind")
+            if kind != "round":
+                continue
+            # From here the record is a round archive and must be validated
+            # strictly. A round envelope without a payload is unreadable: it
+            # proves an archive existed but cannot be trusted.
+            data = record.get("data")
+            if not isinstance(data, dict):
+                seen_corrupted = True
+                continue
+            if not isinstance(data.get("snapshot"), dict) \
+                    or not isinstance(data.get("repo"), str) \
+                    or not isinstance(data.get("pr_number"), int) \
+                    or data.get("repo") != repo \
+                    or data.get("pr_number") != pr_number:
+                # Missing or mismatched round metadata: unreadable.
+                seen_corrupted = True
+                continue
+            head = data.get("snapshot", {}).get("head_sha")
+            if (not isinstance(head, str)
+                    or not re.fullmatch(r"[0-9a-f]{40}", head)):
+                # A round archive whose recorded HEAD is unverifiable.
+                seen_corrupted = True
+                continue
+            seen_legal_round = True
+            try:
+                # round_id must bind THIS comment to THIS round's own HEAD.
+                if round_id_for_state(data["snapshot"]) != data.get("round_id"):
+                    seen_corrupted = True
+                    continue
+            except Exception:
+                seen_corrupted = True
+                continue
+            command = data["snapshot"].get("command")
+            if not isinstance(command, dict):
+                seen_corrupted = True
+                continue
+            # A legal round belonging to a different source comment, a
+            # different command kind, or a completed command whose notice was
+            # already settled is an ordinary history record: it proves that
+            # OTHER work exists, but it proves nothing about THIS application.
+            if command.get("comment_id") != comment_id:
+                continue
+            if command.get("kind") != "request_deploy":
+                continue
+            if command.get("phase") != "completed":
+                seen_corrupted = True
+                continue
+            # The archive marks the commit point: the command completed and
+            # the round moved on through deploy-ready. A round still in
+            # review-required never committed this application.
+            status = data["snapshot"].get("status")
+            if status in {"deploy-requested", "deploying",
+                          "testing", "succeeded", "failed"}:
+                return "committed"
+            # Deploy-ready marks the round entered the request path, not the
+            # successful completion of this application.
+        if seen_corrupted:
+            return "read_failed"
+        # A matching complete round committed the application. A legal round
+        # archive that never committed (review-required) proves no absence.
+        if seen_legal_round:
+            return "no"
+        # No legal round archive exists at all.
+        return "no"
+
+    async def _request_deploy_still_unapplied(
+        self, repo, pr_number, comment_id,
+    ) -> str:
+        """Classify a request_deploy whose dispatch outcome is unknown.
+
+        Returns one of:
+
+        * ``"committed"`` — the application is durably persisted for this
+          command: the runtime round binds the ORIGINAL command, or the
+          immutable evidence archive proves the original round committed.
+          Recovery must confirm the notice, not retry the write.
+        * ``"not_submitted"`` — ONLY returned when the application was never
+          written: the runtime round is the untouched review round (so the
+          CAS write never progressed it), the original command still
+          authorizes, and no committed archive exists. Safe to re-dispatch
+          under the service's CAS/HEAD/authorization guards.
+        * ``"conflict"`` — a record exists in an inconsistent phase, the round
+          already progressed (deploying/testing/succeeded/failed) or is in
+          review-required, the original command is no longer valid, or no
+          trusted binding can be established. Do NOT re-dispatch; keep
+          verifying only.
+        * ``"read_failed"`` — a read raised, or the evidence archive is
+          unreadable or malformed. We cannot prove the write did or did not
+          land, so do NOT re-dispatch; keep verifying only.
+
+        Commitment is proven from the ORIGINAL execution context, never from
+        the current PR HEAD or the current round alone. The watcher must not
+        re-dispatch an application that may already exist, and must not let an
+        unproven write block a legitimate re-dispatch.
+        """
+        try:
+            pr = await self.proxy.get_pr(repo, pr_number)
+            state = await self.proxy.read_hidden_state(repo, pr_number)
+        except Exception:
+            return "read_failed"
+        if not isinstance(state, dict):
+            return "read_failed"
+        if not isinstance(pr, dict):
+            return "read_failed"
+        pr_head = (
+            (pr.get("head") or {}).get("sha")
+            if isinstance(pr.get("head"), dict) else None
+        )
+        if (not isinstance(pr_head, str)
+                or re.fullmatch(r"[0-9a-f]{40}", pr_head) is None):
+            return "read_failed"
+
+        # The ORIGINAL HEAD is proven ONLY by the immutable evidence record
+        # (evidence kind "round"): its snapshot carries the original execution
+        # HEAD, a round_id binding THIS comment to that HEAD, and a completed
+        # request_deploy command. state["round_archive"]["round_id"] must NOT
+        # stand in for it — service.py _archive_round_unlocked (service.py
+        # 13534) computes rid from the CURRENT state's round_id at archive
+        # time, and drift rounds copy the archive verbatim (service.py
+        # _new_runtime_redeploy_round, service.py 23044), so it records the
+        # round that was archived, not necessarily the original dispatch HEAD.
+        committed = await self._original_round_commits(
+            repo, pr_number, comment_id,
+        )
+        if committed == "committed":
+            return "committed"
+        if committed == "read_failed":
+            # An unreadable or malformed archive proves nothing: verify only,
+            # never re-dispatch on an unproven write.
+            return "read_failed"
+        command = state.get("command")
+        status = state.get("status")
+        # No trusted evidence exists. The command can only be recovered when
+        # the runtime state proves it is the untouched original round: the
+        # round is deploy-ready (never progressed to deploy-requested), the
+        # hidden command still binds THIS exact source comment with kind
+        # request_deploy and phase completed, and the source command grammar
+        # is still valid. A re-dispatch is then safe because any write that
+        # landed in a different round fails the service's own CAS readback
+        # (_request_deploy_retry_readback, service.py 2945).
+        if status == "deploy-ready":
+            if (isinstance(command, dict)
+                    and command.get("comment_id") == comment_id
+                    and command.get("kind") == "request_deploy"
+                    and command.get("phase") == "completed"):
+                valid = await self._source_request_deploy_valid(
+                    repo, pr_number, comment_id,
+                )
+                if valid == "read_failed":
+                    return "read_failed"
+                if valid != "valid":
+                    return "conflict"
+                return "not_submitted"
+            return "conflict"
+        # Any other/unknown status: verify only, never re-execute.
+        return "conflict"
 
     async def _recover_final_command_reply_delivery(
         self, repo, pr_number, comment_id, *, known_outcome=None,
@@ -3212,9 +3659,28 @@ class GitHubCommandWatcher:
             known_outcome = await self._durable_rejected_approval_outcome(
                 repo, pr_number, comment_id,
             )
+        if not isinstance(known_outcome, dict):
+            # No known outcome exists. For an ``approve_deploy`` (or anything
+            # else) it is safe to synthesize one neutral final notice, because
+            # re-dispatch is forbidden. A ``request_deploy`` is different: it is
+            # a lifecycle-only application that must stay re-dispatchable until
+            # its guarded write is either committed or truthfully rejected.
+            # Synthesizing an uncertain final result here would consume the
+            # source and permanently lose the application, so return without a
+            # reply and let the watcher re-dispatch it.
+            kind = await self._source_command_kind(repo, pr_number, comment_id)
+            if kind == "request_deploy":
+                logger.info(
+                    "watcher deferring request_deploy to re-dispatch repo=%s pr=%s comment_id=%s",
+                    repo, pr_number, comment_id,
+                )
+                return None
         post_reply = getattr(self.controller, "_post_command_reply", None)
         if not callable(post_reply):
             return None
+        uncertain_lead_builder = getattr(
+            self.controller, "_uncertain_reply_lead_for_source", None,
+        )
         if (isinstance(known_outcome, dict)
                 and known_outcome.get("result") in {"accepted", "rejected", "uncertain"}):
             result = known_outcome["result"]
@@ -3226,12 +3692,42 @@ class GitHubCommandWatcher:
                 topic = "command-result-uncertain"
             error = result == "rejected"
             if result == "uncertain":
-                # Recompute deployment evidence in the service against the
-                # current HEAD/round/comment before choosing any stronger text.
-                message = (
-                    "这条命令的处理结果暂时无法确认，当前无法确认部署请求是否发送；"
-                    "请勿重复审批。请以 PR Summary 当前显示的状态为准。"
-                )
+                # A request_deploy must never be finalized as uncertain: it is
+                # a lifecycle-only application that stays re-dispatchable until
+                # its guarded write is committed or truthfully rejected. Defer
+                # to the re-dispatch path instead of consuming it here.
+                if (await self._source_command_kind(
+                        repo, pr_number, comment_id) == "request_deploy"):
+                    logger.info(
+                        "watcher deferring uncertain request_deploy to re-dispatch repo=%s pr=%s comment_id=%s",
+                        repo, pr_number, comment_id,
+                    )
+                    return None
+                # Choose the wording from the TRUSTED source command, read
+                # from GitHub here, so a request_deploy save is never reported
+                # as a sent deployment and an approve_deploy keeps its real
+                # deployment safety prompt. Fall back to neutral text when the
+                # service helper is unavailable.
+                message = ""
+                if callable(uncertain_lead_builder):
+                    try:
+                        pr = await self.proxy.get_pr(repo, pr_number)
+                        state = await self.proxy.read_hidden_state(repo, pr_number)
+                        head = (
+                            (pr.get("head") or {}).get("sha")
+                            if isinstance(pr, dict) else ""
+                        )
+                        message = await uncertain_lead_builder(
+                            repo, pr_number, comment_id,
+                            state if isinstance(state, dict) else {}, head,
+                        )
+                    except Exception:
+                        message = ""
+                if not isinstance(message, str) or not message.strip():
+                    message = (
+                        "这条命令的处理结果暂时无法确认。系统不会重复执行这条命令；"
+                        "请以 PR Summary 当前显示的状态为准。"
+                    )
             elif result == "rejected":
                 if not message.strip():
                     message = "这条审批命令被拒绝；请以 PR Summary 当前显示的状态为准。"
@@ -4466,6 +4962,45 @@ class GitHubCommandWatcher:
 
     def _clear_ordinary_pr_scan_retry(self, repo: str, pr_number: int) -> None:
         self._ordinary_pr_scan_retries.pop((repo, pr_number), None)
+
+    def _request_deploy_recovery_ready(self, repo, pr_number, comment_id) -> bool:
+        key = (repo, pr_number, comment_id)
+        retry = self._request_deploy_recovery_retry.get(key)
+        if not isinstance(retry, dict):
+            return True
+        return self._monotonic() >= retry.get("retry_after", 0.0)
+
+    def _defer_request_deploy_recovery(self, repo, pr_number, comment_id) -> None:
+        """Schedule the next bounded re-verification of an owed notice.
+
+        Exponential backoff capped well above one poll interval so a persistent
+        read failure or unresolved notice cannot cause a GitHub request storm.
+        A different PR's scan is never delayed by this entry.
+        """
+        key = (repo, pr_number, comment_id)
+        previous = self._request_deploy_recovery_retry.get(key)
+        attempts = 1
+        if isinstance(previous, dict):
+            attempts = min(8, int(previous.get("attempts", 0)) + 1)
+        base = max(30.0, float(self.config.poll_interval_seconds))
+        delay = min(900.0, base * (2 ** min(attempts - 1, 5)))
+        self._request_deploy_recovery_retry[key] = {
+            "attempts": attempts,
+            "retry_after": self._monotonic() + delay,
+        }
+        while len(self._request_deploy_recovery_retry) > 4096:
+            self._request_deploy_recovery_retry.pop(
+                next(iter(self._request_deploy_recovery_retry)), None,
+            )
+        logger.info(
+            "watcher request_deploy recovery deferred repo=%s pr=%s comment_id=%s attempts=%s retry_seconds=%.1f",
+            repo, pr_number, comment_id, attempts, delay,
+        )
+
+    def _clear_request_deploy_recovery(self, repo, pr_number, comment_id) -> None:
+        self._request_deploy_recovery_retry.pop(
+            (repo, pr_number, comment_id), None,
+        )
 
     def _machine_projection_version(self, repo: str):
         policy = getattr(self.controller, "policy", None)
@@ -7745,9 +8280,31 @@ class GitHubCommandWatcher:
             persisted_command.get("comment_id")
             if isinstance(persisted_command, dict) else None
         )
-        if (type(persisted_comment_id) is int
-                and persisted_comment_id > 0
-                and persisted_comment_id == cursor
+        # A completed command may sit AT the cursor, or BEHIND it when a bot
+        # comment (for example this watcher's own reply) advanced the cursor
+        # past it. Both shapes are recoverable; only an id above the cursor is
+        # genuinely new work handled by the scan below.
+        persisted_at_cursor = (
+            type(persisted_comment_id) is int
+            and persisted_comment_id > 0
+            and persisted_comment_id == cursor
+        )
+        persisted_behind_cursor = (
+            type(persisted_comment_id) is int
+            and persisted_comment_id > 0
+            and persisted_comment_id < cursor
+        )
+        # NOTE: this recovery deliberately runs regardless of the in-process
+        # recent-command status. The cursor sweep above retires every record
+        # at or below the cursor as "already_processed", including a
+        # retryable request_deploy failure whose owner notice is still
+        # outstanding. Gating on that status would therefore re-suppress the
+        # exact PR808 shape we are recovering. The request_deploy branch below
+        # is idempotent (a terminal accepted/rejected result stops it, a
+        # superseded lifecycle status stops it, and the notice itself is
+        # idempotent), and _read_final_command_result is cached, so re-running
+        # it per poll is cheap and safe.
+        if ((persisted_at_cursor or persisted_behind_cursor)
                 and persisted_command.get("phase") == "completed"):
             source_comment = next(
                 (item for item in comments if isinstance(item, dict)
@@ -7762,16 +8319,200 @@ class GitHubCommandWatcher:
                 comment_id=persisted_comment_id,
             )
             if source_command.is_command:
-                final_result = await self._recover_final_command_reply_delivery(
-                    repo, pr_number, persisted_comment_id,
-                )
-                if final_result is None:
-                    return
-                consumed = await self._consume_final_command_reply(
-                    repo, pr_number, persisted_comment_id,
-                )
-                if not consumed:
-                    return
+                persisted_kind = _command_kind(source_command)
+                if persisted_kind == "request_deploy":
+                    # A persisted, completed request_deploy means the guarded
+                    # lifecycle write landed. If its source-bound final result
+                    # is already terminal, there is nothing left to recover;
+                    # fall through so newer comments are not blocked by a
+                    # command that already finished. Otherwise its only
+                    # remaining work is the idempotent owner notice, which the
+                    # service completes when re-dispatched. NEVER synthesize an
+                    # uncertain final reply here: that would mark a saved
+                    # application unconfirmed and consume it.
+                    existing = await self._read_final_command_result(
+                        repo, pr_number, persisted_comment_id,
+                    )
+                    record = self._recent_command_records.get(
+                        (repo, pr_number, persisted_comment_id),
+                    )
+                    # A legacy "uncertain" marker is NOT terminal for a
+                    # request_deploy: the application is committed (this branch
+                    # requires a completed command), but its owner notice may
+                    # never have been delivered. Re-dispatching completes that
+                    # idempotent notice. Because a source may carry only ONE
+                    # terminal result marker, that completion cannot add a new
+                    # marker, so ``existing`` would stay "uncertain" forever and
+                    # the notice would be re-probed every poll. Remember
+                    # settlement explicitly on the in-process record. This flag
+                    # is NOT the sweep-populated status: the cursor sweep retires
+                    # every record at/below the cursor as "already_processed",
+                    # which must not be read as "notice delivered".
+                    notice_settled = (
+                        isinstance(record, dict)
+                        and record.get("request_deploy_notice_settled") is True
+                    )
+                    if (not notice_settled
+                            and existing not in {"accepted", "rejected"}
+                            and state.get("status") == "deploy-requested"
+                            and not self._request_deploy_recovery_ready(
+                                repo, pr_number, persisted_comment_id)):
+                        # Bounded backoff before any read-only probe: a persistent
+                        # read failure or unresolved notice must not hit GitHub on
+                        # every poll. Only this PR yields; others keep scanning.
+                        logger.info(
+                            "watcher request_deploy recovery backing off repo=%s pr=%s comment_id=%s",
+                            repo, pr_number, persisted_comment_id,
+                        )
+                        return
+                    if (not notice_settled
+                            and existing not in {"accepted", "rejected"}
+                            and state.get("status") == "deploy-requested"):
+                        # Cross-restart settlement: the in-process flag is lost
+                        # on restart, so confirm the DURABLE owner notice on
+                        # GitHub before re-dispatching. A committed application
+                        # whose notice is already posted must not be reprocessed
+                        # forever after every restart. This is read-only.
+                        notice_probe = getattr(
+                            self.controller,
+                            "request_deploy_owner_notice_delivered", None,
+                        )
+                        if callable(notice_probe):
+                            try:
+                                delivered = await notice_probe(
+                                    repo, pr_number, persisted_comment_id,
+                                )
+                            except Exception:
+                                delivered = None
+                            if delivered is True:
+                                notice_settled = True
+                            elif delivered is None:
+                                # Cannot prove the notice state. Only keep
+                                # verifying: never re-execute on a read failure.
+                                # Back off so a persistent read failure does not
+                                # become a per-poll GitHub request storm.
+                                logger.info(
+                                    "watcher request_deploy notice state unreadable repo=%s pr=%s comment_id=%s — defer",
+                                    repo, pr_number, persisted_comment_id,
+                                )
+                                self._defer_request_deploy_recovery(
+                                    repo, pr_number, persisted_comment_id,
+                                )
+                                return
+                    owed = (
+                        existing not in {"accepted", "rejected"}
+                        and not notice_settled
+                        and state.get("status") == "deploy-requested"
+                    )
+                    if notice_settled:
+                        # Durable or in-process settlement: retire the record
+                        # and fall through so newer comments are not starved.
+                        # The owner notice is proven present, so nothing is
+                        # duplicated. Do NOT consume the source here: notice
+                        # presence is not proof the application completed —
+                        # only a confirmed final reply does that (handled
+                        # below when the result is actually terminal).
+                        project_label = getattr(
+                            self.controller, "_project_status_best_effort", None,
+                        )
+                        if callable(project_label):
+                            try:
+                                await project_label(
+                                    repo, pr_number, "deploy-requested",
+                                )
+                            except Exception:
+                                pass
+                        self._clear_request_deploy_recovery(
+                            repo, pr_number, persisted_comment_id,
+                        )
+                        self._remember_recent_command_already_processed(
+                            repo, pr_number, persisted_comment_id,
+                        )
+                        if (existing is not None
+                                and existing in {"accepted", "rejected"}):
+                            await self._consume_final_command_reply(
+                                repo, pr_number, persisted_comment_id,
+                            )
+                    if owed:
+                        self._mark_recent_command_processing(
+                            repo, pr_number, persisted_comment_id,
+                        )
+                        self._mark_recent_command_dispatch_started(
+                            repo, pr_number, persisted_comment_id,
+                        )
+                        begin_reply_tracking = getattr(
+                            self.controller, "begin_command_reply_tracking", None,
+                        )
+                        if (callable(begin_reply_tracking)
+                                and not asyncio.iscoroutinefunction(begin_reply_tracking)):
+                            begin_reply_tracking(
+                                repo, pr_number, persisted_comment_id,
+                            )
+                        settled = False
+                        try:
+                            settled = await self.controller.on_command(
+                                source_command, repo, pr_number, persisted_comment_id,
+                            )
+                        except Exception as exc:
+                            logger.warning(
+                                "watcher request_deploy notice recovery failed repo=%s pr=%s comment_id=%s reason=%s",
+                                repo, pr_number, persisted_comment_id,
+                                _github_failure_reason(exc),
+                            )
+                        final_result = await self._read_final_command_result(
+                            repo, pr_number, persisted_comment_id,
+                        )
+                        if final_result in {"accepted", "rejected"}:
+                            # A confirmed terminal result completes the
+                            # application regardless of the handler's settled
+                            # signal: retire the record and consume the source.
+                            self._clear_request_deploy_recovery(
+                                repo, pr_number, persisted_comment_id,
+                            )
+                            self._remember_recent_command_already_processed(
+                                repo, pr_number, persisted_comment_id,
+                            )
+                            if settled is True:
+                                # The handler also confirmed its notice; mark
+                                # it settled so it is never re-probed.
+                                settled_record = self._recent_command_records.get(
+                                    (repo, pr_number, persisted_comment_id),
+                                )
+                                if isinstance(settled_record, dict):
+                                    settled_record["request_deploy_notice_settled"] = True
+                            await self._consume_final_command_reply(
+                                repo, pr_number, persisted_comment_id,
+                            )
+                            return
+                        # Neither a trusted terminal result nor confirmation of
+                        # the notice: keep the recovery responsibility and back
+                        # off so this source is not re-probed every poll. This
+                        # applies both when the handler returned True but the
+                        # outcome is still uncertain, and when both are absent.
+                        self._defer_request_deploy_recovery(
+                            repo, pr_number, persisted_comment_id,
+                        )
+                        self._finish_recent_command(
+                            repo, pr_number, persisted_comment_id,
+                            failure_reason="request_deploy_notice_not_confirmed",
+                            retryable=True,
+                        )
+                        return
+                elif persisted_at_cursor:
+                    # Preserve the legacy recovery for a non-request_deploy
+                    # command sitting exactly at the cursor. A command BEHIND
+                    # the cursor was already consumed and must not have a new
+                    # reply synthesized for it here.
+                    final_result = await self._recover_final_command_reply_delivery(
+                        repo, pr_number, persisted_comment_id,
+                    )
+                    if final_result is None:
+                        return
+                    consumed = await self._consume_final_command_reply(
+                        repo, pr_number, persisted_comment_id,
+                    )
+                    if not consumed:
+                        return
         native_comment_budget = 3
         native_comments_processed = 0
 
@@ -7790,17 +8531,117 @@ class GitHubCommandWatcher:
             if (isinstance(recent_command, dict)
                     and str(recent_command.get("failure_reason", "")).startswith(
                         "dispatch_outcome_unknown")):
-                # Recover only the source-bound final reply. The deployment
-                # handler may already have sent its POST, so never dispatch it
-                # again while the outcome or reply is uncertain.
-                result = await self._recover_final_command_reply_delivery(
+                # A prior dispatch left its outcome unconfirmed. An
+                # ``approve_deploy`` may already have POSTed, so its reply is
+                # the only thing that may be recovered — never re-dispatch it.
+                # A ``request_deploy`` is a lifecycle-only application with no
+                # Agent Core side effect: when its write demonstrably did not
+                # land (cursor still behind the source, no completed command),
+                # re-dispatch it under the service's own CAS/HEAD/authorization
+                # guards instead of synthesizing an uncertain final reply that
+                # would wrongly consume it. This is the structural fix that
+                # keeps an unresolved /request_deploy recoverable after the
+                # watcher's own bot reply previously advanced the cursor past
+                # it.
+                kind = await self._source_command_kind(
                     repo, pr_number, comment_id,
                 )
-                if result is not None:
-                    await self._consume_final_command_reply(
+                if kind == "request_deploy":
+                    if not self._request_deploy_recovery_ready(
+                            repo, pr_number, comment_id):
+                        # Bounded backoff: do not re-hit GitHub for this source
+                        # every poll. Other PRs keep scanning normally.
+                        logger.info(
+                            "watcher request_deploy recovery backing off repo=%s pr=%s comment_id=%s",
+                            repo, pr_number, comment_id,
+                        )
+                        return
+                    # request_deploy is a lifecycle-only application with no
+                    # Agent Core side effect. Its persisted state decides the
+                    # recovery action; only a confirmed-absent write may be
+                    # re-executed.
+                    status = await self._request_deploy_still_unapplied(
                         repo, pr_number, comment_id,
                     )
-                return
+                    record = self._recent_command_records.get(
+                        (repo, pr_number, comment_id),
+                    )
+                    if status == "committed":
+                        # Already persisted for this command, or superseded by a
+                        # newer round. The behind/at-cursor persisted branch owns
+                        # the idempotent notice; never re-dispatch and never
+                        # synthesize a competing terminal reply here. Retire the
+                        # source (no reply) so it cannot pin this PR's cursor
+                        # above newer commands; if this source owns the persisted
+                        # round, the persisted branch still sees it at the cursor.
+                        self._clear_request_deploy_recovery(
+                            repo, pr_number, comment_id,
+                        )
+                        if not await self._consume_comment_cursor(
+                                repo, pr_number, comment_id):
+                            return
+                        self._finish_recent_command(
+                            repo, pr_number, comment_id,
+                            failure_reason="request_deploy_already_committed",
+                            retryable=False,
+                        )
+                        return
+                    if status != "not_submitted":
+                        # No other classification may re-execute. Every
+                        # non-dispatchable status (read_failed, conflict,
+                        # review-required, an unknown status) is verify-only and
+                        # waits for the next bounded cycle without touching the
+                        # persisted round. A rejected final result, if already
+                        # bound to the source, is consumed once.
+                        result = await self._read_final_command_result(
+                            repo, pr_number, comment_id,
+                        )
+                        if result in {"accepted", "rejected"}:
+                            self._clear_request_deploy_recovery(
+                                repo, pr_number, comment_id,
+                            )
+                            await self._consume_final_command_reply(
+                                repo, pr_number, comment_id,
+                            )
+                        else:
+                            self._defer_request_deploy_recovery(
+                                repo, pr_number, comment_id,
+                            )
+                        logger.info(
+                            "watcher request_deploy verify-only repo=%s pr=%s comment_id=%s status=%s",
+                            repo, pr_number, comment_id, status,
+                        )
+                        return
+                    # status == "not_submitted": the only re-execution path. It is
+                    # permitted only for a deploy-ready round on the same HEAD
+                    # whose original command is still valid and which has no
+                    # persisted record for this source (all proven above). It
+                    # must stay bounded: the gate at the top of this branch
+                    # enforces the backoff afterwards, and a successful dispatch
+                    # advances the cursor past the source.
+                    self._defer_request_deploy_recovery(
+                        repo, pr_number, comment_id,
+                    )
+                    if isinstance(record, dict):
+                        record["failure_reason"] = None
+                        record["last_failure_reason"] = (
+                            "reattempt_request_deploy_after_unknown"
+                        )
+                    logger.info(
+                        "watcher reattempt request_deploy repo=%s pr=%s comment_id=%s status=%s",
+                        repo, pr_number, comment_id, status,
+                    )
+                else:
+                    # An approve_deploy may already have POSTed. Recover only
+                    # its source-bound final reply; never dispatch it again.
+                    result = await self._recover_final_command_reply_delivery(
+                        repo, pr_number, comment_id,
+                    )
+                    if result is not None:
+                        await self._consume_final_command_reply(
+                            repo, pr_number, comment_id,
+                        )
+                    return
             if (isinstance(recent_command, dict)
                     and recent_command.get("failure_reason") == "cursor_persist_not_confirmed"
                     and recent_command.get("dispatch_completed_at")):
@@ -7864,6 +8705,23 @@ class GitHubCommandWatcher:
                 # evidence. Only the configured App's own comments and a
                 # trusted human author can drive this watcher. A trusted
                 # review-completion comment is exempted inside the helper.
+                #
+                # CRITICAL: this includes our OWN bot replies. Advancing the
+                # cursor to a reply's own id must never skip an earlier source
+                # command that is still unresolved (a dispatched request_deploy
+                # whose write/reply is not confirmed). Otherwise the reply
+                # would "process" past a source that still owes work, and the
+                # application would be lost. Refuse to advance in that case so
+                # the lower-id source is retried on this/next cycle.
+                if await self._bot_reply_masks_unresolved_source(
+                        repo, pr_number, fresh_comment_obj, state, comment_id,
+                        comments=comments,
+                ):
+                    logger.info(
+                        "watcher skipping cursor advance over unresolved source repo=%s pr=%s bot_comment=%s",
+                        repo, pr_number, comment_id,
+                    )
+                    return
                 if state.get("head_sha"):
                     state = await self.proxy.persist_cursor(
                         repo, pr_number, comment_id,
