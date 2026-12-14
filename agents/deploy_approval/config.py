@@ -164,6 +164,18 @@ def resolve_authorized_repos(desired: list[str], authorized: list) -> list[str]:
     return [repo for repo in desired if repo in authorized_set]
 
 
+def scoped_repos(config, repos: list[str]) -> list[str]:
+    if getattr(config, "deploy_approval_mode", "production") != "dev":
+        return repos
+    from .github_state_proxy import development_pr_scope
+
+    repo, number = development_pr_scope(config)
+    if (number <= 0 or repo not in DEFAULT_GITHUB_REPOS
+            or repo not in validate_repository_names(config.github_repos)):
+        raise ValueError("invalid development PR scope")
+    return [repo] if repo in repos else []
+
+
 @dataclass
 class Config:
     config_dir: str = DEFAULT_CONFIG_DIR

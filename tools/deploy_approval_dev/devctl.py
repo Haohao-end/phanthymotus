@@ -728,11 +728,7 @@ async def _prepare_read_context(config):
     config.dev_actor_id = str(author_id)
     config.active_repos = [repo]
     config.auth_valid = True
-    config.policy_active_repos = [
-        official for official in OFFICIAL_REPOSITORIES
-        if any(isinstance(item, str) and item.casefold() == official.casefold()
-               for item in installed_repos)
-    ]
+    config.policy_active_repos = [repo]
     return runtime, repo, pr_number
 
 

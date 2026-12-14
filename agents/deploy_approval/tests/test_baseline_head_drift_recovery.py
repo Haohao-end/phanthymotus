@@ -49,7 +49,7 @@ def _setup(*, auth=True, repo=REPO, old_head=OLD_HEAD, new_head=NEW_HEAD,
     proxy.get_issue_comments = AsyncMock(side_effect=comments_read)
     proxy.persist_cursor = AsyncMock(side_effect=persist)
     controller = SimpleNamespace()
-    async def reconcile(r, n):
+    async def reconcile(r, n, **kwargs):
         if store["state"]["head_sha"] != pr["head"]["sha"]:
             store["state"] = {**store["state"], "head_sha": pr["head"]["sha"],
                                "status": "review-required", "review_evidence": {},
@@ -67,7 +67,9 @@ def _setup(*, auth=True, repo=REPO, old_head=OLD_HEAD, new_head=NEW_HEAD,
 async def test_existing_cursor_head_drift_baseline_recovers():
     watcher, proxy, controller, _, store, _ = _setup()
     assert await watcher._baseline_pr(REPO, 347)
-    controller.reconcile_pr.assert_awaited_once_with(REPO, 347)
+    controller.reconcile_pr.assert_awaited_once_with(
+        REPO, 347, defer_machine_projection=True,
+    )
     assert store["state"]["head_sha"] == NEW_HEAD
     assert store["state"]["last_processed_comment_id"] >= 20
 

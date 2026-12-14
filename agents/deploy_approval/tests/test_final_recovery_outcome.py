@@ -17,6 +17,7 @@ from ..agent_core_client import (
     AgentCoreError,
 )
 from ..config import Config, validate_config
+from ..evidence_models import round_id_for_state
 from ..github_state_proxy import _validate_hidden_state
 from ..models import BuildInfo, MachineInfo
 from ..policy import Policy
@@ -4594,6 +4595,13 @@ async def test_request_deploy_head_drift_history_uses_previous_status():
       `review-required` → `review-required`
     """
     controller, proxy, _policy, _github, _config = _controller()
+    proxy.read_evidence_records = AsyncMock(return_value=[])
+    controller._archive_round_unlocked = AsyncMock(
+        side_effect=lambda repo, pr, state, reason: {
+            "round_id": round_id_for_state(state),
+            "sha256": "a" * 64,
+        },
+    )
 
     # Seed lifecycle with pre-existing History including Lifecycle initialized.
     from ..github_state_proxy import _build_hidden_state_body as _bhsb, _build_history_block
@@ -4621,7 +4629,7 @@ async def test_request_deploy_head_drift_history_uses_previous_status():
     async def _find_trusted(_repo, _pr):
         return {"id": 42, "body": body_holder["body"]}
 
-    async def _write_hidden_state(_repo, _pr, vis, _st):
+    async def _write_hidden_state(_repo, _pr, vis, _st, **_kwargs):
         body_holder["body"] = _bhsb(vis, _st)
         return {"id": 42}
 
@@ -4631,8 +4639,10 @@ async def test_request_deploy_head_drift_history_uses_previous_status():
     proxy.read_hidden_state = AsyncMock(return_value=dict(state))
 
     proxy.get_pr = AsyncMock(return_value={
+        "number": 1,
         "state": "open", "merged": False, "draft": False,
         "head": {"sha": "b" * 40},  # DRIFTED HEAD
+        "base": {"repo": {"full_name": "repo"}},
         "user": {"id": 111, "login": "alice"},
     })
     proxy.comment_identity = AsyncMock(return_value=("111", "alice"))
@@ -4710,8 +4720,10 @@ async def test_reconcile_head_drift_history_uses_previous_status():
     proxy.project_status_label = AsyncMock()
     proxy.comment_identity = AsyncMock(return_value=("111", "alice"))
     proxy.get_pr = AsyncMock(return_value={
+        "number": 1,
         "state": "open", "merged": False, "draft": False,
         "head": {"sha": "b" * 40},  # DRIFTED HEAD
+        "base": {"repo": {"full_name": "repo"}},
         "user": {"id": 111, "login": "alice"},
     })
 
@@ -4752,7 +4764,7 @@ async def test_reconcile_head_drift_history_uses_previous_status():
     async def _find_trusted(_repo, _pr):
         return {"id": 42, "body": body_holder["body"]}
 
-    async def _write_hidden_state(_repo, _pr, vis, _st):
+    async def _write_hidden_state(_repo, _pr, vis, _st, **_kwargs):
         body_holder["body"] = _bhsb(vis, _st)
         return {"id": 42}
 
@@ -4765,6 +4777,13 @@ async def test_reconcile_head_drift_history_uses_previous_status():
     state["head_sha"] = "a" * 40
 
     controller = DeployController(config, proxy, policy, MagicMock())
+    proxy.read_evidence_records = AsyncMock(return_value=[])
+    controller._archive_round_unlocked = AsyncMock(
+        side_effect=lambda repo, pr, state, reason: {
+            "round_id": round_id_for_state(state),
+            "sha256": "a" * 64,
+        },
+    )
 
     await controller.reconcile_pr("repo", 1)
 

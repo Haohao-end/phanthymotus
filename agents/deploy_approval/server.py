@@ -643,7 +643,9 @@ async def _resolve_active_repos(
     ]
     target_config = config or getattr(github, "config", None)
     if target_config is not None:
-        target_config.policy_active_repos = policy_active
+        from .config import scoped_repos
+        active = scoped_repos(target_config, active)
+        target_config.policy_active_repos = scoped_repos(target_config, policy_active)
     inactive = [repo for repo in desired_repos if repo.lower() not in active]
     logger.info("github desired repos: %s", desired_repos)
     logger.info("github authorized desired repos: %s", active)

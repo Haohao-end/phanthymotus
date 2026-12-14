@@ -4763,6 +4763,9 @@ class GitHubCommandWatcher:
                 new_policy_active = resolve_authorized_repos(
                     list(DEFAULT_GITHUB_REPOS), authorized_names,
                 )
+                from .config import scoped_repos
+                new_active = scoped_repos(self.config, new_active)
+                new_policy_active = scoped_repos(self.config, new_policy_active)
             except RuntimeError:
                 self.config.auth_valid = False
                 self.config.active_repos = []

@@ -6931,7 +6931,7 @@ class DeployController:
                             candidate_groups, state, repo,
                         ),
                         repo, remaining_components,
-                        current_machine_probe_deadline(),
+                        None,
                     )
                     retry_commands = sorted(self._authorized_approval_commands(
                         verified_groups,
@@ -12417,9 +12417,25 @@ class DeployController:
                 results[cid] = "n/a"
                 continue
 
-            # Resolve core client (only for components with cases)
+            # Bind the case to the endpoint recorded for this exact deployment.
+            # A record without an address cannot prove the runtime's real
+            # binding, so never substitute another endpoint.
+            node_host = self._canonical_primary_ipv4(deployment_record.get("ip", ""))
+            if not node_host:
+                logger.warning(
+                    "case deployment %s for %s has no recorded endpoint; "
+                    "refusing to run against an unbound address",
+                    machine_alias, cid,
+                )
+                results[cid] = "fail"
+                continue
+
+            # The endpoint client re-verifies machine identity and repository
+            # authorization; a stale or reassigned address fails closed.
             try:
-                core = await self._core_for_node(node_id, repo)
+                core = await self._core_for_machine_endpoint(
+                    machine, node_host, repo,
+                )
             except Exception as e:
                 logger.warning("case core resolve %s: %s", cid, e)
                 results[cid] = "fail"
@@ -12446,7 +12462,7 @@ class DeployController:
                 "driver_path": comp.get("driver_path", ""),
                 "runtime_id": driver_id,
                 "node_id": node_id,
-                "node_host": selected_endpoint,
+                "node_host": node_host,
                 "image_ref": image_ref,
                 "machine_alias": machine_alias,
                 "_core": core,
@@ -16166,6 +16182,8 @@ class DeployController:
         allow_bot_origin: bool = False,
         allow_missing_state: bool = False,
         reply_to: int | None = None,
+        recovery_state: dict | None = None,
+        recovered_ids=None,
     ) -> bool:
         """Post one command-bound public reply, confirming uncertain POSTs by readback."""
         if result is not None and result not in {"accepted", "rejected", "uncertain"}:
@@ -16275,6 +16293,17 @@ class DeployController:
             legal = []
             malformed = False
             for item in items:
+                if recovery_state is not None:
+                    if not isinstance(item, dict) or not isinstance(item.get("body"), str):
+                        return -1, None, "", ""
+                    if str(comment_id) in reply_marker_re.findall(item["body"]):
+                        cid = item.get("id")
+                        if (type(cid) is not int or cid <= comment_id
+                                or not self.proxy.is_bot_comment(item)
+                                or not item["body"].startswith(comments_mod.BOT_MARKER)
+                                or item.get("issue_url") != expected_issue_url
+                                or item.get("url") != f"{api_base}/repos/{repo}/issues/comments/{cid}"):
+                            return -1, None, "", ""
                 if (not isinstance(item, dict)
                         or not isinstance(item.get("body"), str)
                         or not self.proxy.is_bot_comment(item)):
@@ -16316,6 +16345,14 @@ class DeployController:
         notice_result = result
         classification, bot_comment_id, bound_reply_body, existing_result = \
             existing_final_result(comments)
+        if recovery_state is not None:
+            if (classification < 0 or result != "accepted" or state != recovery_state
+                    or not self._review_recovery_pr_matches(pr, repo, pr_number, head_sha)):
+                return False
+            if classification and existing_result != "uncertain":
+                return existing_result == "accepted"
+            if not await self._approval_recovery_proven(repo, state, origin, recovered_ids):
+                return False
         bot_comment_url = f"{api_base}/repos/{repo}/issues/comments/{bot_comment_id}" if isinstance(bot_comment_id, int) and bot_comment_id > 0 else None
         if classification == 1 and result is not None:
             if not existing_result:
@@ -16434,6 +16471,13 @@ class DeployController:
                             repo, pr_number, comment_id, False,
                         )
                         return False
+                    if recovery_state is not None:
+                        if (await self.proxy.get_comment(repo, comment_id) != origin
+                                or await self.proxy.read_hidden_state(repo, pr_number) != state
+                                or not self._review_recovery_pr_matches(
+                                    await self.proxy.get_pr(repo, pr_number), repo, pr_number, head_sha)
+                                or not await self._approval_recovery_proven(repo, state, origin, recovered_ids)):
+                            return False
                     # (2) PATCH the updated body, then an INDEPENDENT GET of
                     # the original Bot comment on BOTH the success and the
                     # exception path — never reuse the PATCH response as the
@@ -16540,6 +16584,15 @@ class DeployController:
             # be absent, pending, or malformed — never assume it posted.
             return False
 
+        if recovery_state is not None:
+            latest = await self.proxy.get_issue_comments(repo, pr_number)
+            if (not isinstance(latest, list) or existing_final_result(latest)[0] != 0
+                    or await self.proxy.get_comment(repo, comment_id) != origin
+                    or await self.proxy.read_hidden_state(repo, pr_number) != state
+                    or not self._review_recovery_pr_matches(
+                        await self.proxy.get_pr(repo, pr_number), repo, pr_number, head_sha)
+                    or not await self._approval_recovery_proven(repo, state, origin, recovered_ids)):
+                return False
         try:
             posted = await self.proxy.post_issue_comment(repo, pr_number, body)
         except Exception as post_error:
@@ -17001,6 +17054,8 @@ class DeployController:
         )
         if transient_projection_failure:
             return "incomplete"
+        if deployments:
+            await self._retry_recovered_reply(repo, pr_number, refreshed_state)
         return "refreshed"
 
     async def _post_deploy_ready_notice(
@@ -17100,29 +17155,11 @@ class DeployController:
                 expected_components=state_components,
             )
 
-        def latest_notice_marker(comments) -> str:
-            if not isinstance(comments, list):
-                return ""
-            marker_re = re.compile(
-                r"<!-- deploy-approval-notice:v1:[0-9a-f]{64} -->",
-            )
-            found = []
-            for index, comment in enumerate(comments):
-                if (not isinstance(comment, dict)
-                        or not isinstance(comment.get("body"), str)
-                        or not self.proxy.is_bot_comment(comment)):
-                    continue
-                match = marker_re.search(comment["body"])
-                if match is None:
-                    continue
-                comment_id = comment.get("id")
-                if type(comment_id) is int:
-                    order = (2, comment_id, index)
-                else:
-                    created_at = str(comment.get("created_at", "") or "")
-                    order = (1 if created_at else 0, created_at, index)
-                found.append((order, match.group(0)))
-            return max(found, key=lambda item: item[0])[1] if found else ""
+        def notice_marker(text, identity=notice_identity):
+            digest = hashlib.sha256(text.encode()).hexdigest()
+            return "<!-- deploy-approval-notice:v1:" + hashlib.sha256(
+                (identity + "\0" + digest).encode(),
+            ).hexdigest() + " -->"
 
         if not await context_is_current():
             return False
@@ -17178,37 +17215,63 @@ class DeployController:
             message_lines.append("部署申请已经提交，不需要重复申请。")
         message_lines.append("如需查询机器状态和进度，执行：")
         message_lines.append("`/deploy_status`")
-        message_digest = hashlib.sha256(
-            "\n".join(message_lines).encode("utf-8"),
-        ).hexdigest()
-        marker = "<!-- deploy-approval-notice:v1:" + hashlib.sha256(
-            (notice_identity + "\0" + message_digest).encode("utf-8"),
-        ).hexdigest() + " -->"
-        legacy_marker = ""
-        if lifecycle_status == "deploy-ready":
-            legacy_identity = "\0".join((
-                repo, str(pr_number), head_sha, round_id, lifecycle_status,
-                str(build_comment_id), event_fingerprint, projection_version,
-            ))
-            legacy_marker = "<!-- deploy-approval-notice:v1:" + hashlib.sha256(
-                (legacy_identity + "\0" + message_digest).encode("utf-8"),
-            ).hexdigest() + " -->"
+        marker = notice_marker("\n".join(message_lines))
+        base = self.config.github_api_url.rstrip("/") + f"/repos/{repo}/issues"
+
+        def trusted(item, cid):
+            return (isinstance(item, dict) and type(cid) is int and cid > 0
+                    and item.get("id") == cid and self.proxy.is_bot_comment(item)
+                    and item.get("url") == f"{base}/comments/{cid}"
+                    and item.get("issue_url") == f"{base}/{pr_number}")
+
+        def latest_notice(items):
+            matches = []
+            for item in items:
+                if not isinstance(item, dict) or not trusted(item, item.get("id")):
+                    continue
+                prefix, _, text = (item.get("body") or "").partition("\n\n")
+                if not text or "<!-- deploy-approval-reply-to-comment:" in text:
+                    continue
+                markers = [notice_marker(text)]
+                if lifecycle_status == "deploy-ready":
+                    markers.append(notice_marker(text, notice_identity + "\0" + projection_version))
+                if any(prefix == comments_mod.BOT_MARKER + "\n" + m for m in markers):
+                    matches.append(item)
+            return max(matches, key=lambda item: item["id"], default=None)
         try:
             comments = await self.proxy.get_issue_comments(repo, pr_number)
         except Exception:
             return False
         if not isinstance(comments, list):
             return False
-        last_marker = latest_notice_marker(comments)
-        if (last_marker == marker
-                or (legacy_marker and last_marker == legacy_marker)):
-            return True
+        previous = latest_notice(comments)
         # The trusted review and live machine projection may change while the
         # comments read waits; the lifecycle and Review evidence guard stays
         # closed until both still match.
         if not await context_is_current():
             return False
         body = "\n".join((comments_mod.BOT_MARKER, marker, "", *message_lines))
+        if previous:
+            cid = previous["id"]
+            try:
+                original = await self.proxy.get_comment(repo, cid)
+            except Exception:
+                return False
+            if not trusted(original, cid) or original.get("body") != previous["body"]:
+                return False
+            if previous["body"].partition("\n\n")[2] == "\n".join(message_lines):
+                return True
+            if not await context_is_current():
+                return False
+            try:
+                await self.proxy.update_comment(repo, cid, body)
+            except Exception as exc:
+                logger.warning("ready notice PATCH %s#%s: %s", repo, pr_number, type(exc).__name__)
+            try:
+                confirmed = await self.proxy.get_comment(repo, cid)
+            except Exception:
+                return False
+            return trusted(confirmed, cid) and confirmed.get("body") == body
         if not await context_is_current():
             return False
         try:
@@ -17218,7 +17281,7 @@ class DeployController:
                 latest = await self.proxy.get_issue_comments(repo, pr_number)
             except Exception:
                 return False
-            return bool(isinstance(latest, list) and latest_notice_marker(latest) == marker)
+            return isinstance(latest, list) and (latest_notice(latest) or {}).get("body") == body
         if (isinstance(posted, dict) and marker in posted.get("body", "")
                 and self.proxy.is_bot_comment(posted)):
             return True
@@ -17226,7 +17289,7 @@ class DeployController:
             latest = await self.proxy.get_issue_comments(repo, pr_number)
         except Exception:
             return False
-        return bool(isinstance(latest, list) and latest_notice_marker(latest) == marker)
+        return isinstance(latest, list) and (latest_notice(latest) or {}).get("body") == body
 
     async def _refresh_machine_adaptation_summary(
         self, repo: str, pr_number: int, state: dict, pr_data: dict,
@@ -19224,7 +19287,7 @@ class DeployController:
             )
             if (not isinstance(write_origin, dict)
                     or write_origin.get("id") != comment_id
-                    or write_origin.get("url") != expected_comment_url
+                    or write_origin.get("url") != source_comment_url
                     or write_origin.get("issue_url") != expected_issue_url
                     or write_source_identity != expected_source_comment_identity):
                 logger.info(
@@ -24777,6 +24840,144 @@ class DeployController:
 
     # ── Reconcile ──
 
+    async def _approval_recovery_proven(self, repo, state, origin, recovered_ids=None):
+        from .commands import parse_command
+
+        if recovered_ids:
+            command = state["command"]
+            if (state["approve_attempts"] != [] or command["kind"] != "approve_deploy"
+                    or command["comment_id"] != origin["id"] or state["status"] != "testing"):
+                return False
+            source = command["args"]
+        else:
+            source, = (a for a in state["approve_attempts"] if a["comment_id"] == origin["id"])
+        await self._check_approval_permissions(
+            self.policy.get_machine(source["machine"], repo=repo), source["actor"], repo,
+        )
+        alias = source["machine"]
+        parsed = parse_command(origin["body"])
+        user = origin.get("user") or {}
+        if (not parsed or parsed.kind != "approve_deploy" or not user.get("id")
+                or not source.get("actor") or user.get("login") != source["actor"]
+                or state.get("runtime_redeploy")):
+            return False
+        components = {c["component_id"]: c for c in state["components"]}
+        expected = recovered_ids or {p["component_id"]: p["runtime_id"] for p in source["preflight"]}
+        if (not expected or (not recovered_ids and len(expected) != len(source["preflight"]))
+                or len(components) != len(state["components"]) or not set(expected) <= components.keys()):
+            return False
+        proven = set()
+        for row in state["deployments"]:
+            machine = self.policy.get_machine(row["machine"], repo=repo)
+            ip = row["ip"]
+            if (row["phase"] != "deployed" or not machine or machine.alias != row["machine"]
+                    or not self._deployment_identity_matches(row, self._deployment_identity_binding(machine, repo))
+                    or not self._machine_endpoint_is_current(machine, ip, repo)):
+                return False
+            for cid in row["component_ids"]:
+                component = components[cid]
+                runtime = component["runtime_id"]
+                image = component["image_ref"]
+                if not runtime or not image or cid in proven:
+                    return False
+                if cid in expected:
+                    if (machine.alias != alias or (not recovered_ids and expected[cid] != runtime)
+                            or parsed.machine_alias not in (None, "", alias, ip)):
+                        return False
+                    command = state["command"]
+                    if command["kind"] == "approve_deploy":
+                        args = command["args"]
+                        if (args.get("node_host") != ip or args.get("node_id") != machine.node_id
+                                or args.get("machine") != alias or args.get("actor") != source["actor"]
+                                or args.get("round_id") != round_id_for_state(state)
+                                or args.get("pending_component_ids")
+                                or not self._deployment_identity_matches(row, args)):
+                            return False
+                checks = [x for x in state["runtime_checks"] if x["component_id"] == cid]
+                if len(checks) != 1:
+                    return False
+                check = checks[0]
+                if (self._runtime_check_is_due(check, datetime.now(timezone.utc))
+                        or check.get("identity_reason") or check["machine"] != machine.alias or check["ip"] != ip
+                        or check.get("deployment_ip", ip) != ip
+                        or check.get("deployment_identity_binding") != row["identity_binding"]
+                        or check["runtime_id"] != runtime or check["status"] != "match"
+                        or check["target_image"] != image or check["observed_image"] != image):
+                    return False
+                proven.add(cid)
+        return proven == components.keys()
+
+    async def _retry_recovered_reply(self, repo, pr_number, state):
+        # The round-local attempt survives replacement of command by acceptance.
+        try:
+            attempts = state.get("approve_attempts")
+            if not attempts:
+                return
+            command = state["command"]
+            start = int(round_id_for_state(state).rsplit("-", 1)[1])
+            runtimes = {c["component_id"]: c["runtime_id"] for c in state["components"]}
+            candidates = []
+            for attempt in attempts:
+                cid = attempt["comment_id"]
+                if cid < start or (command["kind"] == "approve_deploy" and cid < command["comment_id"]):
+                    continue
+                preflight = attempt["preflight"]
+                ids = {p["component_id"] for p in preflight}
+                if not ids or any(runtimes.get(p["component_id"]) != p["runtime_id"] for p in preflight):
+                    continue
+                if any(row["machine"] == attempt["machine"] and ids == set(row["component_ids"])
+                       for row in state["deployments"]):
+                    candidates.append(attempt)
+            uncertain = [a for a in candidates if a["outcome"] == "uncertain"]
+            if len(uncertain) != 1:
+                return
+            cid = uncertain[0]["comment_id"]
+            # Never fall back past a replacement on the same deployment.
+            if any(a["comment_id"] > cid for a in candidates):
+                return
+            await self._send_recovered_reply(repo, pr_number, state, cid)
+        except Exception as exc:
+            logger.warning("approval history %s#%s: %s", repo, pr_number, type(exc).__name__)
+
+    async def _send_recovered_reply(self, repo, pr_number, state, cid, recovered_ids=None):
+        try:
+            command = state["command"]
+            status = state["status"]
+            if (command.get("phase") != "completed" or state["last_processed_comment_id"] < cid
+                    or cid < int(round_id_for_state(state).rsplit("-", 1)[1])
+                    or (command["kind"] == "approve_deploy" and command["comment_id"] != cid)
+                    or (command["kind"] != "approve_deploy" and command["comment_id"] <= cid)):
+                return
+            if status == "failed" and command["kind"] == "record_test" and state.get("test_result") in ("fail", "failed"):
+                stage = "本轮验收未通过，验收失败结果保持不变。"
+            elif status == "succeeded" and command["kind"] == "record_test" and state.get("test_result") == "pass":
+                stage = "本轮验收已通过。"
+            elif status == "testing" and command["kind"] in {"approve_deploy", "request_acceptance"}:
+                if command["kind"] == "request_acceptance":
+                    request = state.get("acceptance_request") or {}
+                    if (request.get("status") != "pending" or request.get("head_sha") != state["head_sha"]
+                            or request.get("round_id") != round_id_for_state(state)):
+                        return
+                    stage = "已提交验收申请，等待验收。"
+                elif state.get("acceptance_request") or state.get("test_result"):
+                    return
+                else:
+                    stage = "\n\n" + "\n".join(comments_mod.stage_next_action_lines(
+                        "testing", repo=repo, pr_number=pr_number,
+                        upload_public_base_url=self._upload_public_base_url(),
+                        machine_owners=self._current_round_machine_owners(state, repo),
+                        blocked_hint=await self._testing_blocked_hint(state, repo, pr_number),
+                    ))
+            else:
+                return
+            await self._post_bound_notice(
+                repo, pr_number, head_sha=state["head_sha"], round_id=round_id_for_state(state),
+                comment_id=cid, topic="deployment-recovered-complete", result="accepted",
+                recovered_ids=recovered_ids, recovery_state=state, message="上一次部署已经确认完成。" + stage + "\n\n`/deploy_status`",
+            )
+        except Exception as exc:
+            logger.warning("approval reply recovery %s#%s: %s", repo, pr_number, type(exc).__name__)
+
     async def reconcile_pr(
         self, repo: str, pr_number: int, *,
         defer_machine_projection: bool = False,
@@ -24951,7 +25152,9 @@ class DeployController:
                 return
 
             if state.get("status") in ("succeeded", "failed"):
-                if not defer_machine_projection:
+                if defer_machine_projection:
+                    await self._retry_recovered_reply(repo, pr_number, state)
+                else:
                     await self.refresh_machine_projection(repo, pr_number)
                 try:
                     await self.proxy.project_status_label(repo, pr_number, state["status"])
@@ -24991,7 +25194,9 @@ class DeployController:
             # Deployment and manual testing are decoupled. Preserve any legacy
             # case_results as history, but never launch automated Cases here.
             if state.get("status") == "testing":
-                if not defer_machine_projection:
+                if defer_machine_projection:
+                    await self._retry_recovered_reply(repo, pr_number, state)
+                else:
                     await self.refresh_machine_projection(repo, pr_number)
                 acceptance = state.get("acceptance_request")
                 pending_acceptance = (
@@ -25923,7 +26128,7 @@ class DeployController:
                 ), "")
                 if recovered_endpoint:
                     try:
-                        await self._reconcile_runtime_image_checks(
+                        refreshed = await self._reconcile_runtime_image_checks(
                             repo, pr_number, refreshed, pr_data, force=True,
                             machine_filter=(machine_alias, recovered_endpoint),
                             allow_uncertain_completed=True,
@@ -25954,33 +26159,15 @@ class DeployController:
                     )
             if (refreshed.get("status") == "testing"
                     and state.get("status") != "testing"):
-                approval_comment_id = int(command.get("comment_id", 0) or 0)
-                next_action_lines = comments_mod.stage_next_action_lines(
-                    "testing",
-                    repo=repo, pr_number=pr_number,
-                    upload_public_base_url=self._upload_public_base_url(),
-                    machine_owners=self._current_round_machine_owners(refreshed, repo),
-                    blocked_hint=await self._testing_blocked_hint(
-                        refreshed, repo, pr_number,
-                    ),
-                )
-                await self._post_bound_notice(
-                    repo, pr_number, head_sha=refreshed["head_sha"],
-                    round_id=round_id_for_state(refreshed),
-                    comment_id=approval_comment_id,
-                    topic="deployment-recovered-complete",
-                    expected_command_kind="approve_deploy",
-                    result="accepted",
-                    message=(
-                        "上一次部署已经确认完成。\n\n"
-                        + "\n".join([
-                            *next_action_lines,
-                            "",
-                            "如需查询最新进度，执行：",
-                            "`/deploy_status`",
-                        ])
-                    ),
-                )
+                if (not recovered_ids or refreshed["head_sha"] != state["head_sha"]
+                        or round_id_for_state(refreshed) != round_id_for_state(state)
+                        or refreshed["command"]["kind"] != "approve_deploy"
+                        or refreshed["command"]["comment_id"] != command["comment_id"]):
+                    return
+                if state.get("approve_attempts") == refreshed.get("approve_attempts") == []:
+                    await self._send_recovered_reply(repo, pr_number, refreshed, command["comment_id"], recovered_ids)
+                else:
+                    await self._retry_recovered_reply(repo, pr_number, refreshed)
             elif recovered_ids and refreshed.get("status") in {"deploy-requested", "deploy-ready"}:
                 remaining = [
                     item for item in refreshed.get("components", [])
@@ -26371,6 +26558,7 @@ class DeployController:
         if not lifecycle_written:
             return "uncertain"
         if lifecycle_written:
+            await self._retry_recovered_reply(repo, pr_number, state)
             for recovered_machine in sorted(recovered_machines):
                 try:
                     await self._save_deployed_machine_log(

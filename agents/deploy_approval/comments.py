@@ -1466,7 +1466,8 @@ def _workflow_lines(
         # While runtime checks block progress, neither step 7 (result) nor
         # step 8 (accepted) may advertise Next: the real next step is to
         # resolve the block, not to record a result or accept.
-        if (not checked and not next_marked and step != "evidence"
+        if (status not in {"failed", "succeeded"}
+                and not checked and not next_marked and step != "evidence"
                 and not (runtime_blocked and step in {"result", "accepted"})):
             line += " \u2190 **Next**"
             next_marked = True

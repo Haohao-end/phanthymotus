@@ -1175,10 +1175,10 @@ class GitHubClient:
             )
         except ValueError as exc:
             raise GitHubError("installation/repositories: invalid repository name") from exc
-        authorized_set = set(normalized_repos)
-        self.config.policy_active_repos = [
-            repo for repo in DEFAULT_GITHUB_REPOS if repo.lower() in authorized_set
-        ]
+        from .config import scoped_repos
+        self.config.policy_active_repos = scoped_repos(self.config, [
+            repo for repo in DEFAULT_GITHUB_REPOS if repo.lower() in normalized_repos
+        ])
         return sorted(repos, key=lambda repo: repo.lower())
 
     async def pr_state(self, repo: str, pr_number: int) -> PrSnapshot | None:
