@@ -761,7 +761,6 @@ def create_app(config: Config | None = None):
         # expand local development to other installed repositories.
         config.github_repos = [target_repo]
         config.host = "127.0.0.1"
-        config.port = 25011
         config.webhook_enabled = False
         config.evidence_public_base_url = str(
             getattr(config, "dev_evidence_url", "") or "",

@@ -164,6 +164,11 @@ def resolve_authorized_repos(desired: list[str], authorized: list) -> list[str]:
     return [repo for repo in desired if repo in authorized_set]
 
 
+def listen_port() -> int:
+    dev = os.getenv("DEPLOY_APPROVAL_MODE", "production").strip().lower() == "dev"
+    return _env_int("APP_PORT", 25011 if dev else Config.port)
+
+
 def scoped_repos(config, repos: list[str]) -> list[str]:
     if getattr(config, "deploy_approval_mode", "production") != "dev":
         return repos
@@ -543,6 +548,7 @@ def load_config() -> Config:
     excluded_prs = excluded_raw.split(",") if excluded_raw.strip() else []
     cfg = Config(
         config_dir=config_dir,
+        port=listen_port(),
         deploy_approval_mode=mode,
         dev_pr=dev_pr,
         dev_machine=dev_machine,

@@ -34,6 +34,6 @@ RUN groupadd -r app && useradd -r -g app -d /app -s /sbin/nologin app \
 USER app
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-    CMD python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:25001/healthz')" || exit 1
+    CMD python3 -c "from http.client import HTTPConnection; from agents.deploy_approval.config import listen_port; c = HTTPConnection('127.0.0.1', listen_port(), timeout=3); c.request('GET', '/healthz'); raise SystemExit(int(c.getresponse().status != 200))"
 
 CMD ["python3", "-m", "agents.deploy_approval.server"]
