@@ -14034,7 +14034,15 @@ class DeployController:
             visible = self._strip_legacy_lifecycle_display_fields(visible)
             return visible.rstrip() + ("\n\n" + history if history else "")
         previous_visible = visible
-        records = await self.proxy.read_evidence_records(repo, pr_number)
+        from .evidence_record_backend import EvidenceRecordBackendError
+        try:
+            records = await self.proxy.read_evidence_records(repo, pr_number)
+        except GitHubStateProxyError as exc:
+            if not isinstance(exc.__cause__, EvidenceRecordBackendError):
+                raise
+            logger.warning("COS evidence projection unavailable %s#%s reason=%s",
+                           repo, pr_number, type(exc.__cause__).__name__)
+            return visible
         archives = [r["data"] for r in records if r["kind"] == "round"]
         attachments = [r["data"] for r in records if r["kind"] == "attachment"]
         operation_candidates_by_identity = {}
